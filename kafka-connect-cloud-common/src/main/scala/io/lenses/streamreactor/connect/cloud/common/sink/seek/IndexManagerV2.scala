@@ -2385,15 +2385,19 @@ class IndexManagerV2(
    *     `seekedOffsets`) and partitions this instance is fenced from.
    *  2. Group eligible items by bucket and chunk them. `.tmp` orphans go in chunks of
    *     `gcBatchSize`. `.lock` items go in chunks of `gcBatchSize` only on a store whose conditional
-   *     multi-object delete is one request (`conditionalDeleteIsBatched`: S3 with batch delete on);
-   *     on a store that deletes one object per request (GCS, ADLS, S3 with batch delete off) each
-   *     `.lock` chunk holds one item, so every storage call is preceded by its own reclaim check.
+   *     multi-object delete is one call for the whole chunk (`conditionalDeleteIsBatched`: S3 with
+   *     batch delete on, and GCS); on a store that deletes one object per request (ADLS, S3 with
+   *     batch delete off) each `.lock` chunk holds one item, so every storage call is preceded by
+   *     its own reclaim check.
    *  3. Delete each chunk. Right before each `.lock` chunk is sent, the reclaim filter runs over
    *     that chunk: a key back in `granularCache` (reloaded by the `put()` thread, before the drain
    *     or while earlier deletes were in flight) is kept and its item dropped. `.tmp` orphans skip
    *     this filter: their path is distinct from the live `.lock`, and they are stale by definition.
    *     A reload that lands during the one delete call covering its key can still lose its
-   *     lock: the key's next commit then fails its lock write before anything reaches a final path,
+   *     lock. On S3 with batch delete on that call is the chunk's `DeleteObjects`. On GCS it is
+   *     the chunk's `StorageBatch`, which is at least ceil(n/100) HTTP requests sent one after
+   *     another. On ADLS and on S3 with batch delete off it is the key's own delete. The key's
+   *     next commit then fails its lock write before anything reaches a final path,
    *     so the task fails; once restarted (Connect does not restart a FAILED task by itself), it
    *     replays from the master floor. A `.lock` is deleted only while it is at
    *     the version GC selected (`deleteFilesIfMatch` with the item's token): a lock another
@@ -2463,8 +2467,10 @@ class IndexManagerV2(
               metrics.incrementGcLocksSkippedChanged(untokened.size.toLong)
               unprocessed --= untokened
             }
-            // A store that deletes one object per request gets one item per call, so the re-check
-            // below runs right before each storage call, not once ahead of a run of them.
+            // A store that deletes one object per request (ADLS, S3 with batch delete off) gets one
+            // item per call, so the re-check below runs right before each storage call. A batched
+            // store (S3 with batch delete on, GCS) gets a whole chunk per call, so the re-check
+            // runs once per chunk.
             val lockChunkSize = if (storageInterface.conditionalDeleteIsBatched) gcBatchSize else 1
             conditional.grouped(lockChunkSize).foreach { selected =>
               // The reclaim filter, right before each chunk: a populated granularCache entry means

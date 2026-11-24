@@ -150,9 +150,11 @@ trait StorageInterface[SM <: FileMetadata] extends ResultProcessors {
   def deleteFilesIfMatch(bucket: String, files: Seq[ConditionalDelete]): Seq[DeleteOutcome]
 
   /**
-   * Whether [[deleteFilesIfMatch]] sends objects with distinct paths as one request (true), or one
-   * request per object in turn (false). A caller that must re-check something right before each
-   * object's delete hands a store that answers false one object per call.
+   * Whether one [[deleteFilesIfMatch]] call covers many objects at once (true), with no chance for
+   * the caller to re-check between them (the store may split the call into several requests, sent
+   * one after another), or sends one request per object in turn (false). A caller that must
+   * re-check something right before each object's delete hands a store that answers false one
+   * object per call.
    */
   def conditionalDeleteIsBatched: Boolean
 

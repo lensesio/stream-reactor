@@ -30,6 +30,7 @@ import io.lenses.streamreactor.connect.cloud.common.sink.seek.CopyOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.DeleteOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.FileOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.NoOverwriteExistingObject
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.ObjectWithETag
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingOperationsProcessors
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingState
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.UploadOperation
@@ -191,6 +192,53 @@ class ConditionalDeleteRealCloudIT
     val current = put(b, single, "v1")
     si.deleteFile(b, single, current) shouldBe Right(())
     exists(b, single) shouldBe false
+  }
+
+  test(
+    "GCS: a call larger than one batch request reports stale and missing objects in input order and deletes only the matching ones",
+  ) {
+    val b       = bucket
+    val prefix  = key("large-batch")
+    val present = 150
+    // Two of each below and two above the 100-delete request boundary of the SDK.
+    val staleIndices    = Set(20, 70, 110, 140)
+    val missingPosition = Set(10, 60, 105, 150)
+
+    val oldGenerations = (0 until present).map { i =>
+      val path = s"$prefix/o$i"
+      val gen  = put(b, path, "v1")
+      if (staleIndices(i)) { val _ = put(b, path, "v2") }
+      gen
+    }
+
+    val remaining = (0 until present).iterator
+    val entries = (0 until present + missingPosition.size).map { position =>
+      if (missingPosition(position)) (ConditionalDelete(s"$prefix/missing-$position", "1"), DeleteOutcome.NotFound)
+      else {
+        val i        = remaining.next()
+        val expected = if (staleIndices(i)) DeleteOutcome.PreconditionFailed else DeleteOutcome.Deleted
+        (ConditionalDelete(s"$prefix/o$i", oldGenerations(i)), expected)
+      }
+    }
+
+    val outcomes = si.deleteFilesIfMatch(b, entries.map(_._1))
+    info(
+      s"GCS outcomes over ${entries.size} entries: ${outcomes.count(_ == DeleteOutcome.Deleted)} deleted, " +
+        s"${outcomes.count(_ == DeleteOutcome.PreconditionFailed)} precondition failed, " +
+        s"${outcomes.count(_ == DeleteOutcome.NotFound)} not found",
+    )
+
+    outcomes shouldBe entries.map(_._2)
+    (0 until present).foreach { i =>
+      val path = s"$prefix/o$i"
+      if (staleIndices(i)) si.getBlobAsString(b, path).value shouldBe "v2"
+      else exists(b, path) shouldBe false
+    }
+
+    // A write conditioned on a deleted object's old generation is refused.
+    val deletedPath = s"$prefix/o0"
+    si.writeBlobToFile(b, deletedPath, ObjectWithETag("again", oldGenerations(0))).isLeft shouldBe true
+    exists(b, deletedPath) shouldBe false
   }
 
   test("GCS: deleteFile at a stale generation fails with DeletePreconditionFailedException") {

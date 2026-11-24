@@ -168,7 +168,8 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
       h.finalObjects shouldBe finalsBefore
       h.storage.pathExists(h.bucket, gcdLock).value shouldBe false
 
-      // The task fails and Connect restarts it: a new instance opens the partition and Kafka
+      // The task fails and an operator restarts it (Connect does not restart a FAILED task by itself):
+      // a new instance opens the partition and Kafka
       // redelivers from the master floor, which open() seeks the consumer to.
       h.a.close()
       val restarted = new Task(h, instance = 1)
@@ -188,6 +189,82 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
         (0L to 20L)
       h.finalObjects.keys.filter(_.contains(s"/${restarted.attempt}/")).flatMap(h.finalObjects).toSeq shouldBe
         Seq(21L)
+    } finally h.close()
+  }
+
+  test(
+    "on a store that deletes many objects per request, a key reloaded while an earlier object in the same GC delete call is being deleted loses its lock, its next commit fails before a final write, and the restarted task replays every record exactly once",
+  ) {
+    // Default batch size: both queued keys land in one chunk, so one delete call covers both and
+    // the reclaim filter runs once, before that call.
+    val h = new TwoInstanceHarness(batchedConditionalDeletes = true)
+    try {
+      val earlier = "date=2024-01-01" // queued for GC first
+      val later   = "date=2024-01-02" // queued for GC second, reloaded during the earlier key's delete
+      val other   = "date=2024-01-03" // committed above the floor before the crash
+      val first   = new Task(h, instance = 0)
+      first.open() shouldBe None
+
+      // Queued at two pre-commits, so the drain takes them in this order.
+      (0L to 5L).foreach(o => first.deliver(o, earlier))
+      first.commit(earlier).value
+      (6L to 9L).foreach(o => first.deliver(o, other))
+      first.commit(other).value
+      first.preCommit() shouldBe 10L // master floor 9; `earlier` (at 5) has no writer and is queued
+      h.a.gcQueueSize shouldBe 1
+      (10L to 14L).foreach(o => first.deliver(o, later))
+      first.commit(later).value
+      (15L to 29L).foreach(o => first.deliver(o, other))
+      first.commit(other).value
+      first.preCommit() shouldBe 30L // master floor 29; `later` (at 14) has no writer and is queued
+      h.a.gcQueueSize shouldBe 2
+      first.deliver(30L, other)
+      first.commit(other).value
+
+      // Record 31 routes to the later key while the earlier key's delete, in the same call, is in
+      // flight: the reclaim filter has already passed the later key, and its writer reloads the lock
+      // at the version GC selected, so the later key's delete still matches.
+      val earlierLock = h.granularLockPath(tp, earlier)
+      val laterLock   = h.granularLockPath(tp, later)
+      h.storage.arm(OnDeleteAt(h.bucket, earlierLock, () => first.deliver(31L, later)))
+      val callsBefore = h.storage.deleteFilesIfMatchCalls
+      h.a.drainGcQueue()
+      first.buffered(later) shouldBe Seq(31L)
+      h.storage.pathExists(h.bucket, earlierLock).value shouldBe false
+      h.storage.pathExists(h.bucket, laterLock).value shouldBe false
+      h.storage.deleteFilesIfMatchCalls - callsBefore shouldBe 1
+      h.metrics(0).getGcLocksDeleted shouldBe 2L
+      h.metrics(0).getGcLocksSkippedReclaimed shouldBe 0L
+      h.a.gcQueueSize shouldBe 0
+
+      // The next commit uploads its temp, then fails on the lock write: nothing reaches a final path.
+      val finalsBefore = h.finalObjects
+      val failed       = first.commit(later).left.value
+      failed shouldBe a[FatalCloudSinkError]
+      h.finalObjects shouldBe finalsBefore
+      h.storage.pathExists(h.bucket, laterLock).value shouldBe false
+
+      // The task fails and an operator restarts it (Connect does not restart a FAILED task by itself):
+      // a new instance opens the partition and Kafka
+      // redelivers from the master floor, which open() seeks the consumer to.
+      h.a.close()
+      val restarted = new Task(h, instance = 1)
+      val floor     = restarted.open().value
+      floor shouldBe Offset(29)
+      val redelivered = Seq(29L -> other, 30L -> other, 31L -> later)
+      redelivered.foreach { case (o, pk) => restarted.deliver(o, pk) }
+      restarted.buffered(other) shouldBe empty
+      restarted.buffered(later) shouldBe Seq(31L)
+      restarted.commit(later).value
+      restarted.preCommit() shouldBe 32L
+
+      val written = h.finalObjects.values.flatten.toSeq
+      written.sorted shouldBe (0L to 31L)
+      written.distinct.size shouldBe written.size
+      h.finalObjects.keys.filter(_.contains(s"/${first.attempt}/")).flatMap(h.finalObjects).toSeq.sorted shouldBe
+        (0L to 30L)
+      h.finalObjects.keys.filter(_.contains(s"/${restarted.attempt}/")).flatMap(h.finalObjects).toSeq shouldBe
+        Seq(31L)
     } finally h.close()
   }
 

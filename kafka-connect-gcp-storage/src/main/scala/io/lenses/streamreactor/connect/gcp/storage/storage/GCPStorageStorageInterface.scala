@@ -523,31 +523,98 @@ class GCPStorageStorageInterface(
     DeletePreconditionFailedException.toDeleteFileResult(file, eTag, deleteBlobIfGenerationMatch(bucket, file, eTag))
 
   /**
-   * One `delete(blobId, ifGenerationMatch)` per object. `delete(BlobId...)` (the form `deleteFiles`
-   * uses) cannot carry a precondition; a `StorageBatch` can, but one request per lock is deliberate:
-   * the GC drain re-checks the reclaim filter before every storage call (see
-   * `conditionalDeleteIsBatched`). The token is the generation `getBlobAsObject` and
-   * `writeBlobToFile` report.
+   * One `StorageBatch` per call, with one `delete(blobId, ifGenerationMatch)` queued per object. The
+   * token is the generation `getBlobAsObject` and `writeBlobToFile` report; an object whose token is
+   * not a generation fails and is not queued.
+   *
+   * The SDK sends the batch as HTTP batch requests of up to 100 deletes, one after another. The GC
+   * drain therefore hands GCS whole `gc.batch.size` chunks, and its reclaim filter runs once per
+   * chunk, not per object.
+   *
+   * Outcomes are read per handle, in input order, so a submit that fails partway keeps every
+   * completed result; only the objects with no result fail with the submit error. A batch submit is
+   * not run under the SDK's retry algorithm: a failed object is reported `Failed` and the GC retries
+   * it later.
    */
-  override def deleteFilesIfMatch(bucket: String, files: Seq[ConditionalDelete]): Seq[DeleteOutcome] =
-    files.map(f => deleteBlobIfGenerationMatch(bucket, f.path, f.eTag))
+  override def deleteFilesIfMatch(bucket: String, files: Seq[ConditionalDelete]): Seq[DeleteOutcome] = {
+    val parsed = files.map(f => parseGeneration(f.path, f.eTag).map(f.path -> _))
+    val valid  = parsed.collect { case Right(pathAndGeneration) => pathAndGeneration }
+    val batchOutcomes =
+      if (valid.isEmpty) Iterator.empty[DeleteOutcome] else deleteInOneBatch(bucket, valid).iterator
+    parsed.map {
+      case Left(malformed) => malformed
+      case Right(_)        => batchOutcomes.next()
+    }
+  }
 
-  override def conditionalDeleteIsBatched: Boolean = false
+  /**
+   * True: one call is one `StorageBatch`, with no reclaim re-check between its objects (see
+   * `deleteFilesIfMatch`).
+   */
+  override def conditionalDeleteIsBatched: Boolean = true
+
+  /** Queues every object, submits once, and returns one outcome per object, in order. Never throws. */
+  private def deleteInOneBatch(bucket: String, objects: Seq[(String, Long)]): Seq[DeleteOutcome] =
+    Try {
+      val batch = storage.batch()
+      val handles = objects.map {
+        case (path, gen) => batch.delete(BlobId.of(bucket, path), BlobSourceOption.generationMatch(gen))
+      }
+      batch -> handles
+    } match {
+      case Failure(ex) =>
+        logger.error(
+          s"[{}] Failed to open or fill a batch of {} conditional deletes for bucket {}",
+          connectorTaskId.show,
+          objects.size,
+          bucket,
+          ex,
+        )
+        objects.map { case (path, _) => DeleteOutcome.Failed(FileDeleteError(ex, path)) }
+      case Success((batch, handles)) =>
+        val submitError = Try(batch.submit()).failed.toOption
+        submitError.foreach { ex =>
+          logger.error(s"[{}] Failed to submit {} conditional deletes to bucket {}",
+                       connectorTaskId.show,
+                       objects.size,
+                       bucket,
+                       ex,
+          )
+        }
+        handles.zip(objects).map {
+          case (handle, (path, _)) if handle.completed() =>
+            toDeleteOutcome(bucket, path, Try(handle.get().booleanValue()))
+          case (_, (path, _)) =>
+            val ex = submitError.getOrElse(new IllegalStateException("no result reported for the delete"))
+            DeleteOutcome.Failed(FileDeleteError(ex, path))
+        }
+    }
 
   private def deleteBlobIfGenerationMatch(bucket: String, file: String, generation: String): DeleteOutcome =
-    Try(generation.toLong) match {
+    parseGeneration(file, generation) match {
+      case Left(malformed) => malformed
+      case Right(gen) =>
+        toDeleteOutcome(bucket,
+                        file,
+                        Try(storage.delete(BlobId.of(bucket, file), BlobSourceOption.generationMatch(gen))),
+        )
+    }
+
+  private def parseGeneration(file: String, generation: String): Either[DeleteOutcome, Long] =
+    Try(generation.toLong).toEither.leftMap { ex =>
+      DeleteOutcome.Failed(FileDeleteError(new IllegalArgumentException(s"not a generation: $generation", ex), file))
+    }
+
+  /** Maps one object's own delete result: `false` and a 404 mean missing, a 412 means the generation moved on. */
+  private def toDeleteOutcome(bucket: String, file: String, result: Try[Boolean]): DeleteOutcome =
+    result match {
+      case Success(true)  => DeleteOutcome.Deleted
+      case Success(false) => DeleteOutcome.NotFound
+      case Failure(ex: StorageException) if ex.getCode == 412 => DeleteOutcome.PreconditionFailed
+      case Failure(ex: StorageException) if ex.getCode == 404 => DeleteOutcome.NotFound
       case Failure(ex) =>
-        DeleteOutcome.Failed(FileDeleteError(new IllegalArgumentException(s"not a generation: $generation", ex), file))
-      case Success(gen) =>
-        Try(storage.delete(BlobId.of(bucket, file), BlobSourceOption.generationMatch(gen))) match {
-          case Success(true)  => DeleteOutcome.Deleted
-          case Success(false) => DeleteOutcome.NotFound
-          case Failure(ex: StorageException) if ex.getCode == 412 => DeleteOutcome.PreconditionFailed
-          case Failure(ex: StorageException) if ex.getCode == 404 => DeleteOutcome.NotFound
-          case Failure(ex) =>
-            logger.error(s"[{}] Failed to delete file {} from bucket {}", connectorTaskId.show, file, bucket, ex)
-            DeleteOutcome.Failed(FileDeleteError(ex, file))
-        }
+        logger.error(s"[{}] Failed to delete file {} from bucket {}", connectorTaskId.show, file, bucket, ex)
+        DeleteOutcome.Failed(FileDeleteError(ex, file))
     }
 
   /**
