@@ -51,6 +51,7 @@ import io.lenses.streamreactor.connect.cloud.common.storage._
 import io.lenses.streamreactor.connect.cloud.common.storage.StorageInterfaceListFilteringBehaviour
 import io.lenses.streamreactor.connect.gcp.storage.storage.GCPStorageFileMetadata
 import io.lenses.streamreactor.connect.gcp.storage.storage.GCPStorageStorageInterface
+import io.lenses.streamreactor.connect.gcp.storage.storage.GCPTransientErrorClassifier
 import SamplePages.emptyPage
 import SamplePages.pages
 import cats.implicits.none
@@ -596,6 +597,53 @@ class GCPStorageStorageInterfaceTest
     capturedCopyRequest.getTarget should be(destinationBlobId)
 
     verify(client).delete(sourceBlobId)
+  }
+
+  "mvFile" should "delete the source only after the rewrite completes" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    mockBlobExistence(sourceBlobId)
+
+    val copyWriter = mock[CopyWriter]
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+    when(client.delete(sourceBlobId)).thenReturn(true)
+
+    storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none).value should be(())
+
+    val order = org.mockito.Mockito.inOrder(client, copyWriter)
+    order.verify(client).copy(any[Storage.CopyRequest])
+    order.verify(copyWriter).getResult()
+    order.verify(client).delete(sourceBlobId)
+  }
+
+  "mvFile" should "keep the source when the rewrite fails with a transient error" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    mockBlobExistence(sourceBlobId)
+
+    val copyWriter = mock[CopyWriter]
+    when(copyWriter.getResult()).thenThrow(new StorageException(503, "Service Unavailable"))
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+
+    val result = storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none)
+
+    result.left.value should be(a[FileMoveError])
+    verify(copyWriter).getResult()
+    verify(client, never).delete(sourceBlobId)
+  }
+
+  "mvFile" should "keep the source and not retry when the rewrite fails its precondition" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    mockBlobExistence(sourceBlobId)
+
+    val preconditionFailed = new StorageException(412, "Precondition Failed")
+    val copyWriter         = mock[CopyWriter]
+    when(copyWriter.getResult()).thenThrow(preconditionFailed)
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+
+    val result = storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none)
+
+    result.left.value.exception should be(preconditionFailed)
+    GCPTransientErrorClassifier.isTransient(result.left.value.exception) should be(false)
+    verify(client, never).delete(sourceBlobId)
   }
 
   "mvFile" should "use doesNotExist precondition if the target file does not exist" in {

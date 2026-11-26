@@ -476,12 +476,16 @@ class GCPStorageStorageInterface(
           val destinationBlob   = Option(storage.get(newBucket, newPath))
           val precondition: Storage.BlobTargetOption = decideMovePrecondition(destinationBlob)
 
-          storage.copy(
+          val copyWriter = storage.copy(
             Storage.CopyRequest.newBuilder()
               .setSource(sourceBlobId)
               .setTarget(destinationBlobId, precondition)
               .build(),
           )
+          // A rewrite can need several calls (e.g. a location, storage class or encryption key
+          // change), and copy() returns after the first. Block until the destination is
+          // committed: deleting the source earlier loses the data.
+          copyWriter.getResult()
 
           // Delete the original blob to complete the move operation
           storage.delete(sourceBlobId)
