@@ -156,7 +156,27 @@ abstract class CoreSinkTaskTestCases[
 
   unitUnderTest should "flush on configured flush time intervals" in {
 
-    val task = createSinkTask()
+    val flushIntervalMillis = 1000L
+    val partitionPath       = s"$PrefixName/$TopicName/1/"
+    val topicPartition      = new TopicPartition(TopicName, 1)
+    val task                = createSinkTask()
+    // Committed object names start with the zero-padded offset of their last record.
+    val lastOffsetFilePrefix = s"${partitionPath}000000000002_"
+
+    def committedFiles(): List[String] = listBucketPath(BucketName, partitionPath).sorted
+
+    // Calls put(empty), which commits writers whose interval has elapsed, until a committed file
+    // holds offset 2 or the deadline passes.
+    def pollUntilFlushedThroughOffset2(): List[String] = {
+      val deadline = System.nanoTime() + 30000L * 1000000L
+      var files    = committedFiles()
+      while (!files.exists(_.startsWith(lastOffsetFilePrefix)) && System.nanoTime() < deadline) {
+        Thread.sleep(100)
+        task.put(Seq().asJava)
+        files = committedFiles()
+      }
+      files
+    }
 
     val props = (defaultProps
       +
@@ -166,31 +186,59 @@ abstract class CoreSinkTaskTestCases[
     ).asJava
 
     task.start(props)
-    task.open(Seq(new TopicPartition(TopicName, 1)).asJava)
+    task.open(Seq(topicPartition).asJava)
+
+    // The interval runs from the writer's creation, which happens inside this put. A put that ends
+    // inside the interval therefore cannot have flushed. A slower one (cold JVM, busy runner) can
+    // cross the interval and legitimately flush the records written so far, so the single-file
+    // assertions below only apply when the put was fast. The margin covers the writer timestamp
+    // being truncated to milliseconds.
+    val putStartNanos = System.nanoTime()
     task.put(records.asJava)
+    val firstPutMillis         = (System.nanoTime() - putStartNanos) / 1000000L
+    val firstPutWithinInterval = firstPutMillis < flushIntervalMillis - 100L
 
-    listBucketPath(BucketName, "/streamReactorBackups/myTopic/1").size should be(0)
+    if (firstPutWithinInterval) {
+      withClue(s"The first put took ${firstPutMillis}ms, inside the ${flushIntervalMillis}ms interval: ") {
+        committedFiles() shouldBe empty
+      }
+    }
 
-    Thread.sleep(1200) // wait for 1000 millisecond so the next call to put will cause a flush
+    val flushedFiles = pollUntilFlushedThroughOffset2()
+    withClue(
+      s"The interval flush did not commit offset 2 within the deadline. Files: ${flushedFiles.mkString(", ")}. ",
+    ) {
+      flushedFiles.exists(_.startsWith(lastOffsetFilePrefix)) shouldBe true
+    }
 
+    // Replay the same offsets, then let the interval elapse again and drive a flush. A replayed
+    // record that was not skipped would now be committed as a new file; close() alone would
+    // discard it and hide the duplicate.
+    task.put(records.asJava)
+    Thread.sleep(flushIntervalMillis + 200L)
     task.put(Seq().asJava)
-    task.put(records.asJava)
 
-    task.close(Seq(new TopicPartition(TopicName, 1)).asJava)
+    task.close(Seq(topicPartition).asJava)
     task.stop()
 
-    val finalFiles = listBucketPath(BucketName, "streamReactorBackups/myTopic/1/")
+    val finalFiles = committedFiles()
     withClue(
-      s"Expected exactly 1 committed file but found ${finalFiles.size}: ${finalFiles.mkString(", ")}. " +
-        s"A count > 1 means the second put(records) was not fully deduped (check Writer.shouldSkip / committedOffset). " +
-        s"A count of 0 means the first flush did not complete (check the 1200ms sleep covers the 1s flush interval).",
+      s"The replayed put(records) added files, so it was not fully deduped (check Writer.shouldSkip / committedOffset). " +
+        s"Before: ${flushedFiles.mkString(", ")}. After: ${finalFiles.mkString(", ")}. ",
     ) {
-      finalFiles.size should be(1)
+      finalFiles shouldBe flushedFiles
     }
-    remoteFileAsString(BucketName, "streamReactorBackups/myTopic/1/000000000002_0_2.json") should be(
+
+    // Every record committed exactly once, in offset order, however the interval split them.
+    finalFiles.map(remoteFileAsString(BucketName, _)).mkString should be(
       """{"name":"sam","title":"mr","salary":100.43}{"name":"laura","title":"ms","salary":429.06}{"name":"tom","title":null,"salary":395.44}""",
     )
 
+    if (firstPutWithinInterval) {
+      withClue(s"The first put took ${firstPutMillis}ms, inside the ${flushIntervalMillis}ms interval: ") {
+        finalFiles shouldBe List(s"${partitionPath}000000000002_0_2.json")
+      }
+    }
   }
 
   unitUnderTest should "flush for every record when configured flush count size of 1" in {
