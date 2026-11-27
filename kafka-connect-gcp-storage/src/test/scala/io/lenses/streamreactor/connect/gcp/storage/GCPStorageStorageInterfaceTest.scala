@@ -45,6 +45,8 @@ import io.lenses.streamreactor.connect.cloud.common.config.ConnectorTaskId
 import io.lenses.streamreactor.connect.cloud.common.config.ObjectMetadata
 import io.lenses.streamreactor.connect.cloud.common.model.UploadableFile
 import io.lenses.streamreactor.connect.cloud.common.model.UploadableString
+import io.lenses.streamreactor.connect.cloud.common.sink.config.CommitRetryConfig
+import io.lenses.streamreactor.connect.cloud.common.sink.metrics.CloudSinkMetrics
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.NoOverwriteExistingObject
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.ObjectWithETag
 import io.lenses.streamreactor.connect.cloud.common.storage._
@@ -639,10 +641,19 @@ class GCPStorageStorageInterfaceTest
     when(copyWriter.getResult()).thenThrow(preconditionFailed)
     when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
 
-    val result = storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none)
+    // The sink's commit chain calls mvFile through the retry wrapper; a 412 must not be retried.
+    val retrying = new RetryingStorageInterface(
+      storageInterface,
+      CommitRetryConfig(maxAttempts = 3, baseDelayMs = 0L, multiplier = 1.0, maxDelayMs = 0L),
+      GCPTransientErrorClassifier,
+      new CloudSinkMetrics(),
+    )
+
+    val result = retrying.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none)
 
     result.left.value.exception should be(preconditionFailed)
-    GCPTransientErrorClassifier.isTransient(result.left.value.exception) should be(false)
+    verify(client, times(1)).copy(any[Storage.CopyRequest])
+    verify(copyWriter, times(1)).getResult()
     verify(client, never).delete(sourceBlobId)
   }
 

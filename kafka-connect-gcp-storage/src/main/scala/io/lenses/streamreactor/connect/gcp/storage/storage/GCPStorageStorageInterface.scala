@@ -556,8 +556,9 @@ class GCPStorageStorageInterface(
    *
    * The rewrite is pinned to the generation read before it starts, on both the source and the
    * target (`generationMatch`). A newer upload that lands while the rewrite runs makes the touch
-   * fail with 412 instead of being overwritten by the older bytes. The newer upload already has a
-   * fresh timestamp, so it needs no touch.
+   * fail instead of being overwritten by the older bytes: 412, or 404 on a bucket without object
+   * versioning, where the pinned generation no longer exists. The newer upload already has a fresh
+   * timestamp, so it needs no touch.
    *
    * @param bucket The name of the GCS bucket.
    * @param path The path of the file to touch.
