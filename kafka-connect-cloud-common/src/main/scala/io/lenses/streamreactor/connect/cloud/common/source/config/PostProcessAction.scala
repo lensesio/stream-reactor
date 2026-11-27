@@ -35,6 +35,10 @@ import io.lenses.streamreactor.connect.config.kcqlprops.KcqlProperties
 
 /**
  * Trait representing a post-process action to be performed on cloud storage.
+ *
+ * Every storage call runs in `IO.blocking`. A call can take seconds to minutes (a GCS MOVE waits
+ * for a multi-call rewrite), and on a compute thread it would stall every other task that shares
+ * the Cats Effect runtime.
  */
 trait PostProcessAction {
 
@@ -73,7 +77,8 @@ trait PostProcessAction {
       )
       _ <-
         if (retainDirs) {
-          IO.fromEither(directoryCache.ensureDirectoryExists(cloudLocation.bucket, dirPath).leftMap(_.exception))
+          IO.blocking(directoryCache.ensureDirectoryExists(cloudLocation.bucket, dirPath))
+            .flatMap(e => IO.fromEither(e.leftMap(_.exception)))
         } else {
           IO.unit
         }
@@ -128,7 +133,8 @@ class DeletePostProcessAction(retainDirs: Boolean) extends PostProcessAction wit
       _         <- IO.delay(logger.debug("Running delete for {}", cloudLocation))
       (path, _) <- preparePaths(retainDirs, cloudLocation, directoryCache)
 
-      del <- IO.fromEither(storageInterface.deleteFiles(cloudLocation.bucket, Seq(path)).leftMap(_.exception))
+      del <- IO.blocking(storageInterface.deleteFiles(cloudLocation.bucket, Seq(path)))
+        .flatMap(e => IO.fromEither(e.leftMap(_.exception)))
     } yield del
 }
 
@@ -151,8 +157,7 @@ case class MovePostProcessAction(
 
       newPath = originalPrefix.map(o => path.replace(o, newPrefix)).getOrElse(path)
       _       = logger.info(s"Moving file from ${cloudLocation.bucket}/$path to $newBucket/$newPath newPrefix: $newPrefix")
-      mov <- IO.fromEither(
-        storageInterface.mvFile(cloudLocation.bucket, path, newBucket, newPath, Option.empty).leftMap(_.exception),
-      )
+      mov <- IO.blocking(storageInterface.mvFile(cloudLocation.bucket, path, newBucket, newPath, Option.empty))
+        .flatMap(e => IO.fromEither(e.leftMap(_.exception)))
     } yield mov
 }
