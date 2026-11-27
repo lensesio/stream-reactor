@@ -554,19 +554,30 @@ class GCPStorageStorageInterface(
    * Updates the lastModified timestamp of a file by copying it to itself.
    * Uses the GCS copy (rewrite) operation to update the timestamp.
    *
+   * The rewrite is pinned to the generation read before it starts, on both the source and the
+   * target (`generationMatch`). A newer upload that lands while the rewrite runs makes the touch
+   * fail with 412 instead of being overwritten by the older bytes. The newer upload already has a
+   * fresh timestamp, so it needs no touch.
+   *
    * @param bucket The name of the GCS bucket.
    * @param path The path of the file to touch.
-   * @return Either a FileTouchError if the operation failed, or Unit if successful.
+   * @return Either a FileTouchError if the file is gone or the rewrite failed, or Unit once the
+   *         rewrite has completed.
    */
   override def touchFile(bucket: String, path: String): Either[FileTouchError, Unit] =
     Try {
       val blobId = BlobId.of(bucket, path)
-      storage.copy(
+      val current = Option(storage.get(blobId))
+        .getOrElse(throw new IllegalStateException(s"Cannot touch $bucket/$path: the object does not exist"))
+      val generation = current.getGeneration.longValue()
+      val copyWriter = storage.copy(
         Storage.CopyRequest.newBuilder()
-          .setSource(blobId)
-          .setTarget(blobId)
+          .setSource(BlobId.of(bucket, path, generation))
+          .setTarget(blobId, Storage.BlobTargetOption.generationMatch(generation))
           .build(),
       )
+      // A rewrite can need several calls, and copy() returns after the first.
+      copyWriter.getResult()
       logger.debug(s"[${connectorTaskId.show}] Touched file $bucket/$path to update lastModified timestamp")
     }.toEither.leftMap(ex => FileTouchError(ex, path)).void
 

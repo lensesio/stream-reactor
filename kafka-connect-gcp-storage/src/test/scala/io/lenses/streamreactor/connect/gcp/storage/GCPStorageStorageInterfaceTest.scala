@@ -932,4 +932,47 @@ class GCPStorageStorageInterfaceTest
     storageInterface.list(bucket, none, none, 1).value.value.files should contain only validKey
   }
 
+  private def mockTouchableBlob(generation: Long): Unit = {
+    val blob = mock[Blob]
+    when(blob.getGeneration).thenReturn(generation)
+    when(client.get(BlobId.of(bucket, path))).thenReturn(blob)
+    ()
+  }
+
+  "touchFile" should "rewrite the current generation onto itself and wait for the rewrite to complete" in {
+    mockTouchableBlob(42L)
+    val copyWriter = mock[CopyWriter]
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+
+    storageInterface.touchFile(bucket, path).value should be(())
+
+    val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] = ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
+    verify(client).copy(copyRequestCaptor.capture())
+    val request = copyRequestCaptor.getValue
+    request.getSource should be(BlobId.of(bucket, path, 42L))
+    request.getTarget.getBlobId should be(BlobId.of(bucket, path))
+    request.getTargetOptions should contain(Storage.BlobTargetOption.generationMatch(42L))
+    verify(copyWriter).getResult()
+  }
+
+  "touchFile" should "fail when a newer generation lands while the rewrite runs" in {
+    mockTouchableBlob(42L)
+    val preconditionFailed = new StorageException(412, "Precondition Failed")
+    val copyWriter         = mock[CopyWriter]
+    when(copyWriter.getResult()).thenThrow(preconditionFailed)
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+
+    val result = storageInterface.touchFile(bucket, path)
+
+    result.left.value should be(a[FileTouchError])
+    result.left.value.exception should be(preconditionFailed)
+  }
+
+  "touchFile" should "fail without copying when the file no longer exists" in {
+    when(client.get(BlobId.of(bucket, path))).thenReturn(null)
+
+    storageInterface.touchFile(bucket, path).left.value should be(a[FileTouchError])
+    verify(client, never).copy(any[Storage.CopyRequest])
+  }
+
 }
