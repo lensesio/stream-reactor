@@ -1942,6 +1942,52 @@ class IndexManagerV2Test
     lockDeleteCallSizes(keyCount = 3, gcBatchSize = 1000, maxObjects = 1) shouldBe Seq(1, 1, 1)
   }
 
+  test("drainGcQueue never puts the same lock path twice in one delete call") {
+    // A store may answer a call holding a path twice one object per request (S3 does), which
+    // would put every later key in the call behind a single reclaim check.
+    val tp = Topic("topic1").withPartition(0)
+    val si = storageMockWithBump()
+    when(si.conditionalDeleteMaxObjects).thenReturn(1000)
+    when(bucketAndPrefixFn(any[TopicPartition])).thenReturn(Right(CloudLocation("bucket", "prefix".some)))
+    when(si.pathExists(anyString(), anyString())).thenReturn(Right(false))
+    when(si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.endsWith("0.lock"))(
+      ArgumentMatchers.eq(indexFileDecoder),
+    ))
+      .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(100)), None), "etag")))
+    when(si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.contains("/0/key-"))(
+      ArgumentMatchers.eq(indexFileDecoder),
+    ))
+      .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(10)), None), "etag-key")))
+    stubDeletesSucceed(si)
+
+    val im = new IndexManagerV2(
+      bucketAndPrefixFn,
+      pendingOperationsProcessors,
+      indexesDirectoryName,
+      gcIntervalSeconds = Int.MaxValue,
+    )(si, connectorTaskId)
+    try {
+      im.open(Set(tp))
+      // key-a is queued, reloaded, and queued again with key-b before the drain runs.
+      im.getSeekedOffsetForPartitionKey(tp, "key-a-x") shouldBe Right(Some(Offset(10)))
+      im.cleanUpObsoleteLocks(tp, Offset(100), Set.empty) shouldBe Right(())
+      im.getSeekedOffsetForPartitionKey(tp, "key-a-x") shouldBe Right(Some(Offset(10)))
+      im.getSeekedOffsetForPartitionKey(tp, "key-b-x") shouldBe Right(Some(Offset(10)))
+      im.cleanUpObsoleteLocks(tp, Offset(100), Set.empty) shouldBe Right(())
+      im.gcQueueSize shouldBe 3
+
+      im.drainGcQueue()
+
+      val calls = conditionalDeleteCalls(si).map(_.map(_.path))
+      calls.flatten.count(_.contains("key-a-x")) shouldBe 2
+      calls.foreach(call => call.distinct shouldBe call)
+      // Queued as [a, b, a]: the second a starts a new call.
+      calls.map(_.size) shouldBe Seq(2, 1)
+    } finally {
+      im.close()
+    }
+  }
+
   test("close() performs final drain of queued GC items") {
     val tp              = Topic("topic1").withPartition(0)
     val bucketAndPrefix = CloudLocation("bucket", "prefix".some)

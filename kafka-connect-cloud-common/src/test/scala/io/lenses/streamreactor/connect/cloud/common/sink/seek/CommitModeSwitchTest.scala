@@ -227,6 +227,25 @@ class CommitModeSwitchTest
     } finally im.close()
   }
 
+  test("the legacy-lock purge sends no more locks per delete call than the store sends in one request") {
+    // gc.batch.size stays at its default (1000); the store takes two per request, as S3 takes
+    // 1000 per DeleteObjects whatever gc.batch.size is.
+    val st = new InMemoryStorageInterface(conditionalDeleteMaxObjects = 2)
+    storage = st
+    seedMaster(99)
+    val keys = Seq("A", "B", "C", "D", "E").map(keyOf)
+    keys.foreach(k => writeIndex(granularPath(k), IndexFile("prev", Some(Offset(120)), None)))
+
+    val im = buildIndexManager(CommitMode.Batch, st)
+    try {
+      im.open(Set(tp)).value
+
+      im.legacyPurged(tp) shouldBe true
+      keys.foreach(k => st.snapshot(bucket).keys should not contain granularPath(k))
+      st.deleteFilesIfMatchCalls shouldBe 3
+    } finally im.close()
+  }
+
   test(
     "[NL] a legacy lock ahead of the master floor does NOT skip replayed records: they are re-written, never lost",
   ) {

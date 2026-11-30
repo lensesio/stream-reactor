@@ -394,6 +394,13 @@ class IndexManagerV2(
   // Exposed for testing only; not part of the public API.
   private[seek] def gcQueueSize: Int = gcQueue.size()
 
+  /**
+   * Objects per conditional delete call: `gcBatchSize`, capped at what the store sends as one
+   * request. At least 1, so a store (or a test mock) answering 0 still gets one object per call.
+   */
+  private def conditionalDeleteChunkSize: Int =
+    math.max(1, math.min(gcBatchSize, storageInterface.conditionalDeleteMaxObjects))
+
   // Best-effort gate: when false, scheduled invocations of drainGcQueue / sweepOrphanedLocks
   // are skipped. Set to false by suspendBackgroundWork() (called from CloudSinkTask.close()),
   // set to true at the end of open(), and again at the end of closePartitions() when this
@@ -1444,9 +1451,10 @@ class IndexManagerV2(
     }
 
   /**
-   * Deletes every fenced legacy lock plus the (now-unused) sweep marker, chunked by
-   * `gcBatchSize` so a provider's batch-delete limit (S3 rejects >1000 keys in one
-   * `DeleteObjects` call) cannot permanently block a high-cardinality partition's purge.
+   * Deletes every fenced legacy lock plus the (now-unused) sweep marker. Locks go in chunks of the
+   * smaller of `gcBatchSize` and the store's per-request limit (`conditionalDeleteMaxObjects`), so a
+   * provider's batch-delete limit (S3 rejects >1000 keys in one `DeleteObjects` call) cannot
+   * permanently block a high-cardinality partition's purge, whatever `gcBatchSize` is.
    *
    * Each lock is deleted only at the version this instance's own fencing left it at (the token
    * `loadLegacy` cached), and only after the master lock is re-read and still shows this
@@ -1478,7 +1486,7 @@ class IndexManagerV2(
           "shows this task's last write; will retry on the next open().",
       )
     } else {
-      val outcomes = lockDeletes.grouped(gcBatchSize).flatMap { chunk =>
+      val outcomes = lockDeletes.grouped(conditionalDeleteChunkSize).flatMap { chunk =>
         chunk.zip(storageInterface.deleteFilesIfMatch(bucket, chunk).padTo(chunk.size, MissingDeleteOutcome))
       }.toList
       val failed  = outcomes.collect { case (d, DeleteOutcome.Failed(err)) => d.path -> err.message() }
@@ -2467,11 +2475,10 @@ class IndexManagerV2(
               unprocessed --= untokened
             }
             // A chunk is never more than the store sends as one request (1 on ADLS and on S3 with
-            // batch delete off, 1000 on S3 with batch delete on, 100 on GCS), so the re-check below
-            // runs right before every storage request, whatever gcBatchSize is. At least 1, so
-            // `grouped` is never given 0.
-            val lockChunkSize = math.max(1, math.min(gcBatchSize, storageInterface.conditionalDeleteMaxObjects))
-            conditional.grouped(lockChunkSize).foreach { selected =>
+            // batch delete off, 1000 on S3 with batch delete on, 100 on GCS), and never holds a path
+            // twice (S3 answers such a call one object per request), so the re-check below runs
+            // right before every storage request, whatever gcBatchSize is.
+            IndexManagerV2.chunkWithDistinctPaths(conditional, conditionalDeleteChunkSize).foreach { selected =>
               // The reclaim filter, right before each chunk: a populated granularCache entry means
               // the put() thread reloaded the key (before the drain, or while earlier chunks were
               // being deleted). A reload reads the lock at the version GC selected, so the token
@@ -3006,6 +3013,27 @@ object IndexManagerV2 {
   private[seek] object GcKind {
     case object Lock      extends GcKind
     case object TmpOrphan extends GcKind
+  }
+
+  /**
+   * Splits `items`, in order, into chunks of at most `size` (at least 1), starting a new chunk
+   * where a path would repeat inside the current one.
+   */
+  private[seek] def chunkWithDistinctPaths(items: Seq[GcItem], size: Int): Seq[Seq[GcItem]] = {
+    val chunks  = Vector.newBuilder[Vector[GcItem]]
+    var current = Vector.empty[GcItem]
+    var paths   = Set.empty[String]
+    items.foreach { item =>
+      if (current.size >= math.max(1, size) || paths.contains(item.path)) {
+        chunks += current
+        current = Vector.empty
+        paths   = Set.empty
+      }
+      current :+= item
+      paths += item.path
+    }
+    if (current.nonEmpty) chunks += current
+    chunks.result()
   }
 
   private[seek] case class GcItem(
