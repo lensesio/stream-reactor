@@ -242,7 +242,7 @@ class CommitModeSwitchTest
 
       im.legacyPurged(tp) shouldBe true
       keys.foreach(k => st.snapshot(bucket).keys should not contain granularPath(k))
-      st.deleteFilesIfMatchCalls shouldBe 3
+      st.deleteFilesIfMatchCallSizes shouldBe Seq(2, 2, 1)
     } finally im.close()
   }
 

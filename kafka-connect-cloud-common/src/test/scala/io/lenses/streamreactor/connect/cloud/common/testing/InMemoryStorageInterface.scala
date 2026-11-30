@@ -90,8 +90,10 @@ class InMemoryStorageInterface(
   // Counts `writeBlobToFile` calls per key (see `writeCount`).
   private val writes = new ConcurrentHashMap[(String, String), AtomicInteger]()
 
-  // Counts `deleteFilesIfMatch` calls (see `deleteFilesIfMatchCalls`).
-  private val deletesIfMatch = new AtomicInteger(0)
+  // Counts `deleteFilesIfMatch` calls (see `deleteFilesIfMatchCalls`), and records each call's
+  // number of objects, in call order (see `deleteFilesIfMatchCallSizes`).
+  private val deletesIfMatch          = new AtomicInteger(0)
+  private val deletesIfMatchCallSizes = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
 
   // ---------- public test helpers ----------
 
@@ -307,6 +309,7 @@ class InMemoryStorageInterface(
 
   override def deleteFilesIfMatch(bucket: String, files: Seq[ConditionalDelete]): Seq[DeleteOutcome] = {
     val _ = deletesIfMatch.incrementAndGet()
+    deletesIfMatchCallSizes.add(files.size)
     files.map(f => deleteIfMatch(bucket, f.path, f.eTag))
   }
 
@@ -327,6 +330,13 @@ class InMemoryStorageInterface(
 
   /** Number of `deleteFilesIfMatch` calls (requests), whatever they contained. */
   def deleteFilesIfMatchCalls: Int = deletesIfMatch.get()
+
+  /** The number of objects in each `deleteFilesIfMatch` call, in call order. */
+  def deleteFilesIfMatchCallSizes: Seq[Int] = {
+    val sizes = Vector.newBuilder[Int]
+    deletesIfMatchCallSizes.forEach(n => sizes += n)
+    sizes.result()
+  }
 
   /** One conditional delete, applied atomically against concurrent writes to the same key. */
   private def deleteIfMatch(bucket: String, path: String, eTag: String): DeleteOutcome = {
