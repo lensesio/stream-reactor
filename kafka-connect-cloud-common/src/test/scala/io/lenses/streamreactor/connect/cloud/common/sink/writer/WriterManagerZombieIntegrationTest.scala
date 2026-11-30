@@ -36,6 +36,8 @@ import io.lenses.streamreactor.connect.cloud.common.sink.naming.ObjectKeyBuilder
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.IndexFile
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.IndexManagerV2
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingOperationsProcessors
+import io.lenses.streamreactor.connect.cloud.common.storage.ConditionalDelete
+import io.lenses.streamreactor.connect.cloud.common.storage.DeleteOutcome
 import io.lenses.streamreactor.connect.cloud.common.storage.StorageInterface
 import io.lenses.streamreactor.connect.cloud.common.testing.FakeFileMetadata
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface
@@ -817,4 +819,129 @@ class WriterManagerZombieIntegrationTest
   // equivalent scenario in BatchCommitScenarioTest (buffer, close before commit, reopen
   // at the master floor, re-deliver, one object) minus the wall-clock key rotation
   // that makes that scenario meaningful -- the other test is strictly stronger.
+
+  // ════════════════════════════════════════════════════════════════════════════════════
+  // End-to-end zombie scenario in granular mode: a key whose lock the new owner deleted
+  // ════════════════════════════════════════════════════════════════════════════════════
+
+  private val granularKey: immutable.Map[PartitionField, String] =
+    Map(ValuePartitionField(PartitionNamePath("key")) -> "X")
+
+  /**
+   * A granular (default commit mode) `WriterManager` whose records all route to the key `granularKey`.
+   * Each final object is named by the LAST offset it holds (`data/<topic>/<partition>/X-<last>.json`),
+   * so two flushes that end at different offsets produce two objects rather than one overwrite.
+   * Flushes happen only when `flush` is set and `commitFlushableWriters()` runs, as in the batch pair.
+   */
+  private def buildGranularWriterManager(
+    im:      IndexManagerV2,
+    storage: StorageInterface[FakeFileMetadata],
+    metrics: CloudSinkMetrics,
+    flush:   java.util.concurrent.atomic.AtomicBoolean,
+  ): WriterManager[FakeFileMetadata] = {
+    val keyNamer = mock[KeyNamer]
+    when(
+      keyNamer.processPartitionValues(
+        any[io.lenses.streamreactor.connect.cloud.common.formats.writer.MessageDetail],
+        any[TopicPartition],
+      ),
+    ).thenReturn(granularKey.asRight[SinkError])
+    val fw = mock[FormatWriter]
+    when(fw.write(any[io.lenses.streamreactor.connect.cloud.common.formats.writer.MessageDetail])).thenReturn(
+      ().asRight,
+    )
+    when(fw.complete()).thenReturn(().asRight)
+    when(fw.rolloverFileOnSchemaChange()).thenReturn(false)
+    val policy = mock[io.lenses.streamreactor.connect.cloud.common.sink.commit.CommitPolicy]
+    when(policy.shouldFlush(any[io.lenses.streamreactor.connect.cloud.common.sink.commit.CommitContext]))
+      .thenAnswer((_: io.lenses.streamreactor.connect.cloud.common.sink.commit.CommitContext) => flush.get())
+    new WriterManager[FakeFileMetadata](
+      commitPolicyFn    = _ => policy.asRight,
+      bucketAndPrefixFn = bucketAndPrefix,
+      keyNamerFn        = _ => keyNamer.asRight,
+      stagingFilenameFn = (_, _) => batchStagingFile().asRight,
+      objKeyBuilderFn = (_, _) => {
+        val okb = mock[ObjectKeyBuilder]
+        when(okb.build(any[Offset], any[Offset], any[Long], any[Long], any[Long])).thenAnswer {
+          (_: Offset, last: Offset, _: Long, _: Long, _: Long) =>
+            CloudLocation(bucket, path = Some(s"data/${tp0.topic.value}/${tp0.partition}/X-${last.value}.json")).asRight
+        }
+        okb
+      },
+      formatWriterFn              = (_, _) => fw.asRight,
+      indexManager                = im,
+      transformerF                = Right(_),
+      schemaChangeDetector        = mock[SchemaChangeDetector],
+      skipNullValues              = false,
+      pendingOperationsProcessors = new PendingOperationsProcessors(storage),
+      commitMode                  = io.lenses.streamreactor.connect.cloud.common.sink.seek.CommitMode.Default,
+      metrics                     = metrics,
+    )
+  }
+
+  /** Flushes every buffered writer once: sets the flush flag, commits, clears the flag. */
+  private def flushWriters(
+    wm:    WriterManager[FakeFileMetadata],
+    flush: java.util.concurrent.atomic.AtomicBoolean,
+  ): Either[io.lenses.streamreactor.connect.cloud.common.sink.BatchCloudSinkError, Unit] = {
+    flush.set(true)
+    val r = wm.commitFlushableWriters()
+    flush.set(false)
+    r
+  }
+
+  test("a zombie that recreates a key the new owner's GC deleted is fenced before it writes a final object") {
+    val storage  = new InMemoryStorageInterface()
+    val metricsA = new CloudSinkMetrics()
+    val metricsB = new CloudSinkMetrics()
+    val imA = new IndexManagerV2(
+      bucketAndPrefixFn           = bucketAndPrefix,
+      pendingOperationsProcessors = new PendingOperationsProcessors(storage),
+      directoryFileName           = directoryName,
+      gcIntervalSeconds           = Int.MaxValue,
+      gcSweepIntervalSeconds      = Int.MaxValue,
+      gcSweepMinAgeSeconds        = Int.MaxValue,
+      gcSweepEnabled              = false,
+      metrics                     = metricsA,
+    )(storage, connectorTaskId)
+    val imB   = buildOtherInstance(storage)
+    val flush = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val wmA   = buildGranularWriterManager(imA, storage, metricsA, flush)
+    val wmB   = buildGranularWriterManager(imB, storage, metricsB, flush)
+    val pk    = WriterManager.derivePartitionKey(granularKey).getOrElse(fail("no partition key"))
+    val lockX = s"$directoryName/${connectorTaskId.name}/.locks/${tp0.topic}/${tp0.partition}/$pk.lock"
+
+    // A owns P and has polled records for X, but routes none of them yet: no writer, nothing cached.
+    imA.open(Set(tp0)).value
+    val epochA = storage.getBlobAsObject[IndexFile](bucket, masterLockPath).value.wrappedObject.epoch
+    // A rebalance hands P to B (newer epoch). B writes X's offsets 1 to 10 into one final object.
+    imB.open(Set(tp0)).value
+    (1 to 10).foreach(o => wmB.write(tp0.withOffset(Offset(o.toLong)), batchMessage(o.toLong)).value)
+    flushWriters(wmB, flush).value
+    val bObject = s"data/${tp0.topic.value}/${tp0.partition}/X-10.json"
+    dataKeys(storage) shouldBe Seq(bObject)
+
+    // B's GC deletes X's lock: the same conditional delete the GC drain makes.
+    val stored = storage.getBlobAsObject[IndexFile](bucket, lockX).value
+    storage.deleteFilesIfMatch(bucket, Seq(ConditionalDelete(lockX, stored.eTag))) shouldBe
+      Seq(DeleteOutcome.Deleted)
+    storage.pathExists(bucket, lockX).value shouldBe false
+
+    // A resumes and routes its records for X, then tries to flush them.
+    val first = wmA.write(tp0.withOffset(Offset(1)), batchMessage(1))
+    (2 to 5).foreach(o => wmA.write(tp0.withOffset(Offset(o.toLong)), batchMessage(o.toLong)))
+    val _ = flushWriters(wmA, flush)
+
+    // B's object is the only copy of offsets 1 to 10.
+    dataKeys(storage) shouldBe Seq(bObject)
+    first.left.value.message() should include("Fenced on")
+    imA.fencedPartitions should contain(tp0)
+    metricsA.getPartitionsFenced shouldBe 1L
+    metricsA.getGranularLockOwnershipChecks shouldBe 1L
+    // A's lock for X stays in storage, empty and under A's own owner and epoch; nothing else ran.
+    val left = storage.getBlobAsObject[IndexFile](bucket, lockX).value.wrappedObject
+    left shouldBe IndexFile(connectorTaskId.lockUuid, None, None, epochA)
+
+    wmA.close(); imA.close(); wmB.close(); imB.close()
+  }
 }

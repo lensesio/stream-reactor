@@ -229,31 +229,37 @@ class InMemoryStorageInterface(
 
   override def getBlob(bucket: String, path: String): Either[FileLoadError, InputStream] = {
     recordRead(bucket, path)
-    val read = Option(store.get((bucket, path)))
-    afterRead(bucket, path)
-    read match {
-      case Some(blob) => Right(new ByteArrayInputStream(blob.bytes))
-      case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+    injectedReadFailure(bucket, path).map(_.asLeft).getOrElse {
+      val read = Option(store.get((bucket, path)))
+      afterRead(bucket, path)
+      read match {
+        case Some(blob) => Right(new ByteArrayInputStream(blob.bytes))
+        case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+      }
     }
   }
 
   override def getBlobAsString(bucket: String, path: String): Either[FileLoadError, String] = {
     recordRead(bucket, path)
-    val read = Option(store.get((bucket, path)))
-    afterRead(bucket, path)
-    read match {
-      case Some(blob) => Right(new String(blob.bytes, StandardCharsets.UTF_8))
-      case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+    injectedReadFailure(bucket, path).map(_.asLeft).getOrElse {
+      val read = Option(store.get((bucket, path)))
+      afterRead(bucket, path)
+      read match {
+        case Some(blob) => Right(new String(blob.bytes, StandardCharsets.UTF_8))
+        case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+      }
     }
   }
 
   override def getBlobAsStringAndEtag(bucket: String, path: String): Either[FileLoadError, (String, String)] = {
     recordRead(bucket, path)
-    val read = Option(store.get((bucket, path)))
-    afterRead(bucket, path)
-    read match {
-      case Some(blob) => Right((new String(blob.bytes, StandardCharsets.UTF_8), blob.eTag))
-      case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+    injectedReadFailure(bucket, path).map(_.asLeft).getOrElse {
+      val read = Option(store.get((bucket, path)))
+      afterRead(bucket, path)
+      read match {
+        case Some(blob) => Right((new String(blob.bytes, StandardCharsets.UTF_8), blob.eTag))
+        case None       => Left(FileNotFoundError(new IOException(s"No such key: $bucket/$path"), path))
+      }
     }
   }
 
@@ -430,6 +436,10 @@ class InMemoryStorageInterface(
     takeFirstHook { case h: OnReadAt if h.matches(bucket, path) => h }.foreach(_.action())
   }
 
+  /** The error an armed `FailReadAt` injects into this content read, which then never sees the store. */
+  private def injectedReadFailure(bucket: String, path: String): Option[FileLoadError] =
+    takeFirstHook { case h: FailReadAt if h.matches(bucket, path) => h }.map(_.asLoadError(bucket, path))
+
   /** Runs an armed `AfterReadAt` action once the read has taken the content, before the caller sees it. */
   private def afterRead(bucket: String, path: String): Unit =
     takeFirstHook { case h: AfterReadAt if h.matches(bucket, path) => h }.foreach(_.action())
@@ -521,6 +531,9 @@ object InMemoryStorageInterface {
 
     def asDeleteError(bucket: String, path: String): FileDeleteError =
       FileDeleteError(new IllegalStateException(s"injected delete failure: $bucket/$path"), path)
+
+    def asLoadError(bucket: String, path: String): FileLoadError =
+      GeneralFileLoadError(new IllegalStateException(s"injected read failure: $bucket/$path"), path)
   }
 
   /** Fail the next write to `(bucket, path)` with `err` (or a default if `None`). */
@@ -566,6 +579,16 @@ object InMemoryStorageInterface {
    */
   final case class OnReadAt(bucket: String, path: String, action: () => Unit) extends Hook {
     def matches(b: String, p: String): Boolean = b == bucket && p == path
+  }
+
+  /**
+   * Fail the next content read of `(bucket, path)` with `err`, or by default a transient
+   * `GeneralFileLoadError` (never "not found" or "empty", which callers treat differently). The read
+   * is counted in `readCount` and does not look at the store.
+   */
+  final case class FailReadAt(bucket: String, path: String, err: Option[FileLoadError] = None) extends Hook {
+    def matches(b:              String, p: String): Boolean       = b == bucket && p == path
+    override def asLoadError(b: String, p: String): FileLoadError = err.getOrElse(super.asLoadError(b, p))
   }
 
   /**

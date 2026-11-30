@@ -24,14 +24,20 @@ import io.lenses.streamreactor.connect.cloud.common.model.TopicPartition
 import io.lenses.streamreactor.connect.cloud.common.model.location.CloudLocation
 import io.lenses.streamreactor.connect.cloud.common.model.location.CloudLocationValidator
 import io.lenses.streamreactor.connect.cloud.common.model.UploadableString
+import io.lenses.streamreactor.connect.cloud.common.sink.FatalCloudSinkError
+import io.lenses.streamreactor.connect.cloud.common.sink.NonFatalCloudSinkError
 import io.lenses.streamreactor.connect.cloud.common.sink.SinkError
+import io.lenses.streamreactor.connect.cloud.common.storage.ConditionalDelete
+import io.lenses.streamreactor.connect.cloud.common.storage.DeleteOutcome
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.AfterReadAt
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.FailDeleteAt
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.FailMoveAt
+import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.FailReadAt
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.LoseWriteResponseAt
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.OnDeleteAt
 import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.OnReadAt
+import io.lenses.streamreactor.connect.cloud.common.testing.InMemoryStorageInterface.OnWriteAt
 import org.scalatest.Assertion
 import org.scalatest.EitherValues
 import org.scalatest.OptionValues
@@ -1965,6 +1971,323 @@ class OwnershipEpochTest extends AnyFunSuite with Matchers with EitherValues wit
 
       h.a.fencedPartitions should contain(tp)
       h.a.fencingReason(tp).getOrElse("") should include("epoch 1003, held epoch 1002")
+    } finally h.close()
+  }
+
+  // ---- an empty granular-lock token is cached only after a master read confirms ownership ----
+
+  private val keyX = "key=X"
+
+  private def lockX(h: TwoInstanceHarness): String = h.granularLockPath(tp, keyX)
+
+  /** Content reads of the master lock so far (every read counts, including the test's own). */
+  private def masterReads(h: TwoInstanceHarness): Int = h.storage.readCount(h.bucket, h.masterLockPath(tp))
+
+  /** Ownership checks instance `i` has made (`GranularLockOwnershipChecks`). */
+  private def checks(h: TwoInstanceHarness, i: Int): Long = h.metrics(i).getGranularLockOwnershipChecks
+
+  /** Deletes a granular lock conditional on its current version, as the GC drain and orphan sweep do. */
+  private def deleteAsGc(h: TwoInstanceHarness, path: String): Assertion = {
+    val eTag = h.readLock(path).value.eTag
+    h.storage.deleteFilesIfMatch(h.bucket, Seq(ConditionalDelete(path, eTag))) shouldBe Seq(DeleteOutcome.Deleted)
+  }
+
+  /** Asserts `result` is a non-fatal error that no error policy may swallow. */
+  private def unswallowableError(result: Either[SinkError, Any]): Assertion =
+    result.left.value match {
+      case e: NonFatalCloudSinkError => e.swallowable shouldBe false
+      case other => fail(s"expected an unswallowable NonFatalCloudSinkError, got $other")
+    }
+
+  test("a zombie that recreates a key the new owner's GC deleted is fenced before it caches the lock") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.a.open(Set(tp)).value // A: epoch 1000
+      h.b.open(Set(tp)).value // B: epoch 1001, the legitimate owner
+      h.b.ensureGranularLock(tp, keyX).value
+      h.b.updateForPartitionKey(tp, keyX, Some(Offset(10)), None).value
+      deleteAsGc(h, lockX(h))
+      val reads = masterReads(h)
+
+      refusedWith(h.a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      masterReads(h) shouldBe reads + 1
+      checks(h, 0) shouldBe 1L
+      h.metrics(0).getPartitionsFenced shouldBe 1L
+      h.a.fencedPartitions should contain(tp)
+      h.a.granularCacheSize shouldBe 0
+      refusedWith(h.a.updateForPartitionKey(tp, keyX, Some(Offset(5)), None), "not in cache")
+      h.b.fencedPartitions shouldBe empty
+    } finally h.close()
+  }
+
+  test("a create while still the owner confirms with one master read and caches the lock") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.a.open(Set(tp)).value
+      val reads = masterReads(h)
+
+      h.a.ensureGranularLock(tp, keyX).value
+
+      masterReads(h) shouldBe reads + 1
+      checks(h, 0) shouldBe 1L
+      h.a.granularCacheSize shouldBe 1
+      h.a.fencedPartitions shouldBe empty
+    } finally h.close()
+  }
+
+  test("a check that reads the master before the new owner opens leaves the zombie unable to commit") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.a.open(Set(tp)).value // epoch 1000
+      // Right after A's check has read the master (still A's), B opens and loads X.
+      val _ = h.storage.arm(
+        AfterReadAt(
+          h.bucket,
+          h.masterLockPath(tp),
+          () => {
+            val _ = h.b.open(Set(tp)).value // epoch 1001
+            h.b.ensureGranularLock(tp, keyX).value
+          },
+        ),
+      )
+
+      h.a.ensureGranularLock(tp, keyX).value
+
+      // B took A's lock over, so A's token no longer matches and its commit fails its condition.
+      h.b.heldEpochOf(tp) shouldBe Some(1001L)
+      h.a.updateForPartitionKey(tp, keyX, Some(Offset(5)), None).isLeft shouldBe true
+      h.readLock(lockX(h)).value.wrappedObject shouldBe IndexFile(h.lockUuid(1), None, None, Some(1001L))
+      // A checked after its create; B checked after taking A's empty lock over.
+      checks(h, 0) shouldBe 1L
+      checks(h, 1) shouldBe 1L
+      h.a.fencedPartitions shouldBe empty
+    } finally h.close()
+  }
+
+  test("a stale instance taking over another stale instance's stray empty lock is fenced") {
+    val h = new TwoInstanceHarness(instanceCount = 3)
+    try {
+      val (z, a, b) = (h.instances(0), h.instances(1), h.instances(2))
+      h.clock.set(1000L)
+      z.open(Set(tp)).value // epoch 1000
+      a.open(Set(tp)).value // epoch 1001
+      b.open(Set(tp)).value // epoch 1002, the legitimate owner
+      b.ensureGranularLock(tp, keyX).value
+      b.updateForPartitionKey(tp, keyX, Some(Offset(10)), None).value
+      deleteAsGc(h, lockX(h))
+
+      // Z recreates X empty under its epoch and is fenced; its lock stays behind.
+      refusedWith(z.ensureGranularLock(tp, keyX), "Fenced on")
+      h.readLock(lockX(h)).value.wrappedObject shouldBe IndexFile(h.lockUuid(0), None, None, Some(1000L))
+
+      // A takes Z's older-epoch empty lock over, then its check finds B.
+      refusedWith(a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      a.fencedPartitions should contain(tp)
+      a.granularCacheSize shouldBe 0
+      h.readLock(lockX(h)).value.wrappedObject shouldBe IndexFile(h.lockUuid(1), None, None, Some(1001L))
+      checks(h, 0) shouldBe 1L
+      checks(h, 1) shouldBe 1L
+      b.fencedPartitions shouldBe empty
+    } finally h.close()
+  }
+
+  test("a take-over that loses its race and re-reads a recreated empty lock is fenced") {
+    val h = new TwoInstanceHarness(instanceCount = 3)
+    try {
+      val (z, a, b) = (h.instances(0), h.instances(1), h.instances(2))
+      h.clock.set(1000L)
+      z.open(Set(tp)).value // epoch 1000
+      z.ensureGranularLock(tp, keyX).value
+      z.updateForPartitionKey(tp, keyX, Some(Offset(3)), None).value
+      z.evictGranularLock(tp, keyX)
+      a.open(Set(tp)).value // epoch 1001
+      // A reads X (with content). Before A's take-over write lands: B opens, takes X over and
+      // commits on it, B's GC deletes it, and Z recreates it empty.
+      val _ = h.storage.arm(
+        OnWriteAt(
+          h.bucket,
+          lockX(h),
+          () => {
+            val _ = b.open(Set(tp)).value // epoch 1002
+            b.ensureGranularLock(tp, keyX).value
+            b.updateForPartitionKey(tp, keyX, Some(Offset(10)), None).value
+            val _ = deleteAsGc(h, lockX(h))
+            val _ = z.ensureGranularLock(tp, keyX)
+          },
+          onlyIf = {
+            case lock: IndexFile => lock.owner == h.lockUuid(1)
+            case _ => false
+          },
+        ),
+      )
+
+      refusedWith(a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      // A's first write lost its race; the re-read took Z's empty lock over, and the check found B.
+      h.metrics(1).getGranularLockOwnershipBumpRaces shouldBe 1L
+      a.fencedPartitions should contain(tp)
+      a.granularCacheSize shouldBe 0
+      h.readLock(lockX(h)).value.wrappedObject shouldBe IndexFile(h.lockUuid(1), None, None, Some(1001L))
+      // A checked once, after its take-over; Z after each of its two creates (the first while it
+      // still owned the partition). B took over a lock with content: no check.
+      checks(h, 1) shouldBe 1L
+      checks(h, 0) shouldBe 2L
+      checks(h, 2) shouldBe 0L
+    } finally h.close()
+  }
+
+  test(
+    "a transient master-read failure after a create caches nothing, and the retry caches when no other owner exists",
+  ) {
+    val h = new TwoInstanceHarness()
+    try {
+      h.a.open(Set(tp)).value
+      val reads = masterReads(h)
+      val _     = h.storage.arm(FailReadAt(h.bucket, h.masterLockPath(tp)))
+
+      unswallowableError(h.a.ensureGranularLock(tp, keyX))
+      h.a.granularCacheSize shouldBe 0
+
+      // The re-delivered record finds A's own empty lock with nothing cached and checks again.
+      h.a.ensureGranularLock(tp, keyX).value
+
+      masterReads(h) shouldBe reads + 2
+      checks(h, 0) shouldBe 2L
+      h.a.granularCacheSize shouldBe 1
+      h.a.fencedPartitions shouldBe empty
+    } finally h.close()
+  }
+
+  test(
+    "a transient master-read failure after a create caches nothing, and the retry fences when a newer owner opened in between",
+  ) {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.a.open(Set(tp)).value
+      val _ = h.storage.arm(FailReadAt(h.bucket, h.masterLockPath(tp)))
+
+      unswallowableError(h.a.ensureGranularLock(tp, keyX))
+      h.a.granularCacheSize shouldBe 0
+
+      h.b.open(Set(tp)).value // epoch 1001
+      refusedWith(h.a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      checks(h, 0) shouldBe 2L
+      h.a.fencedPartitions should contain(tp)
+      h.a.granularCacheSize shouldBe 0
+    } finally h.close()
+  }
+
+  test("a create whose response was lost is confirmed on the same call's re-read") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.a.open(Set(tp)).value // epoch 1000
+      h.b.open(Set(tp)).value // epoch 1001
+      val _ = h.storage.arm(LoseWriteResponseAt(h.bucket, lockX(h)))
+
+      refusedWith(h.a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      // The create landed: the stored lock is A's own empty lock, and nothing was cached.
+      h.readLock(lockX(h)).value.wrappedObject shouldBe IndexFile(h.lockUuid(0), None, None, Some(1000L))
+      checks(h, 0) shouldBe 1L
+      h.a.fencedPartitions should contain(tp)
+      h.a.granularCacheSize shouldBe 0
+    } finally h.close()
+  }
+
+  test("repairing a 0-byte granular lock under a newer master owner fences the zombie") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.a.open(Set(tp)).value
+      h.storage.putRaw(h.bucket, lockX(h), Array.emptyByteArray)
+      h.b.open(Set(tp)).value
+
+      refusedWith(h.a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      checks(h, 0) shouldBe 1L
+      h.a.fencedPartitions should contain(tp)
+      h.a.granularCacheSize shouldBe 0
+    } finally h.close()
+  }
+
+  test("a missing master lock at the ownership check fails fatally without fencing") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.a.open(Set(tp)).value
+      h.storage.deleteFiles(h.bucket, Seq(h.masterLockPath(tp))).value
+
+      val result = h.a.ensureGranularLock(tp, keyX)
+
+      result.left.value shouldBe a[FatalCloudSinkError]
+      refusedWith(result, "missing or empty")
+      checks(h, 0) shouldBe 1L
+      h.a.fencedPartitions shouldBe empty
+      h.a.granularCacheSize shouldBe 0
+    } finally h.close()
+  }
+
+  test("a master lock at our epoch under another owner fences the creator") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.clock.set(1000L)
+      h.storage.putRaw(h.bucket, h.masterLockPath(tp), Array.emptyByteArray)
+      h.a.open(Set(tp)).value
+      // B opens over a 0-byte master too: with no previous epoch both take the clock-only epoch.
+      h.storage.putRaw(h.bucket, h.masterLockPath(tp), Array.emptyByteArray)
+      h.b.open(Set(tp)).value
+      h.a.heldEpochOf(tp) shouldBe Some(1000L)
+      h.b.heldEpochOf(tp) shouldBe Some(1000L)
+
+      refusedWith(h.a.ensureGranularLock(tp, keyX), "Fenced on")
+
+      checks(h, 0) shouldBe 1L
+      h.a.fencedPartitions should contain(tp)
+      h.a.granularCacheSize shouldBe 0
+    } finally h.close()
+  }
+
+  test("reloading our own committed lock makes no master read") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.a.open(Set(tp)).value
+      h.a.ensureGranularLock(tp, keyX).value
+      h.a.updateForPartitionKey(tp, keyX, Some(Offset(5)), None).value
+      val reads = masterReads(h)
+
+      h.a.evictGranularLock(tp, keyX)
+      h.a.getSeekedOffsetForPartitionKey(tp, keyX).value shouldBe Some(Offset(5))
+      h.a.evictGranularLock(tp, keyX)
+      h.a.ensureGranularLock(tp, keyX).value
+
+      masterReads(h) shouldBe reads
+      checks(h, 0) shouldBe 1L // the create's check only
+    } finally h.close()
+  }
+
+  test("commits make no master reads") {
+    val h = new TwoInstanceHarness()
+    try {
+      h.a.open(Set(tp)).value
+      h.a.ensureGranularLock(tp, keyX).value
+      val (chain, _, _) = twoCopyChain(h, pendingOffset = 8L)
+      val reads         = masterReads(h)
+
+      h.a.updateForPartitionKey(tp, keyX, Some(Offset(1)), None).value
+      h.a.updateForPartitionKey(tp, keyX, Some(Offset(2)), None).value
+      h.a.updateForPartitionKey(tp, keyX, Some(Offset(2)), Some(chain)).value
+      new PendingOperationsProcessors(h.storage)(h.taskIds(0))
+        .processPendingOperations(tp, Some(Offset(2)), chain, (t, co, ps) => h.a.updateForPartitionKey(t, keyX, co, ps))
+        .value shouldBe Some(Offset(8))
+
+      masterReads(h) shouldBe reads
+      checks(h, 0) shouldBe 1L // the create's check only
     } finally h.close()
   }
 

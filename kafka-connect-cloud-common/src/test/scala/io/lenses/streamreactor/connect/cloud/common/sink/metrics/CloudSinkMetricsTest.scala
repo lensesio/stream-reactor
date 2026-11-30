@@ -119,6 +119,14 @@ class CloudSinkMetricsTest extends AnyFunSuiteLike with Matchers with BeforeAndA
     metrics.getMasterLockFailures shouldBe 1L
   }
 
+  test("GranularLockOwnershipChecks increments and reads back through the MBean") {
+    val mbean: CloudSinkMetricsMBean = metrics
+    mbean.getGranularLockOwnershipChecks shouldBe 0L
+    metrics.incrementGranularLockOwnershipChecks()
+    metrics.incrementGranularLockOwnershipChecks()
+    mbean.getGranularLockOwnershipChecks shouldBe 2L
+  }
+
   // --- Sweep counters ---
 
   test("SweepRuns and SweepOrphansEnqueued increment correctly") {

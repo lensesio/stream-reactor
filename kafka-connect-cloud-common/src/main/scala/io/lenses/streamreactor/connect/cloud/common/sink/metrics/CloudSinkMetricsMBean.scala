@@ -178,6 +178,14 @@ trait CloudSinkMetricsMBean {
   def getGranularLockOwnershipBumpRaces: Long
 
   /**
+   * Cumulative master-lock reads made to confirm partition ownership before caching an empty
+   * granular-lock token: after a create, a 0-byte repair or load, a take-over of an empty lock, or a
+   * reload of this task's own empty lock. Rises in bursts after a rebalance (keys created but not
+   * committed) and after a rollback clean-up. Never made on the commit path.
+   */
+  def getGranularLockOwnershipChecks: Long
+
+  /**
    * Cumulative `preCommit` cycles where the dirty-flag gate suppressed the master-lock write
    * (`globalSafeOffset` had not advanced). The ratio
    * `masterLockWriteSkipped / (masterLockWriteSkipped + masterLockUpdates + masterLockFailures)`
@@ -491,6 +499,7 @@ class CloudSinkMetrics() extends CloudSinkMetricsMBean {
   private val partitionsFenced                         = new LongAdder()
   private val granularLockOwnershipBumps               = new LongAdder()
   private val granularLockOwnershipBumpRaces           = new LongAdder()
+  private val granularLockOwnershipChecks              = new LongAdder()
   private val masterLockWriteSkipped                   = new LongAdder()
   private val masterLockWriteForcedRevoke              = new LongAdder()
   private val masterLockWriteForcedStop                = new LongAdder()
@@ -587,6 +596,7 @@ class CloudSinkMetrics() extends CloudSinkMetricsMBean {
   override def getPartitionsFenced:                         Long    = partitionsFenced.sum()
   override def getGranularLockOwnershipBumps:               Long    = granularLockOwnershipBumps.sum()
   override def getGranularLockOwnershipBumpRaces:           Long    = granularLockOwnershipBumpRaces.sum()
+  override def getGranularLockOwnershipChecks:              Long    = granularLockOwnershipChecks.sum()
   override def getMasterLockWriteSkipped:                   Long    = masterLockWriteSkipped.sum()
   override def getMasterLockWriteForcedRevoke:              Long    = masterLockWriteForcedRevoke.sum()
   override def getMasterLockWriteForcedStop:                Long    = masterLockWriteForcedStop.sum()
@@ -696,6 +706,7 @@ class CloudSinkMetrics() extends CloudSinkMetricsMBean {
   def incrementPartitionsFenced():               Unit = partitionsFenced.increment()
   def incrementGranularLockOwnershipBumps():     Unit = granularLockOwnershipBumps.increment()
   def incrementGranularLockOwnershipBumpRaces(): Unit = granularLockOwnershipBumpRaces.increment()
+  def incrementGranularLockOwnershipChecks():    Unit = granularLockOwnershipChecks.increment()
 
   def incrementMasterLockWriteSkipped(): Unit = masterLockWriteSkipped.increment()
 

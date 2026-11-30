@@ -1545,6 +1545,10 @@ class IndexManagerV2(
    * pending chain (a live granular zombie also driving it), re-reads and retries up to
    * [[MaxLegacyBumpAttempts]] times before giving up for this cycle -- the caller
    * (`snapshotLegacyLocks`) treats a final failure as non-fatal and retries on the next `open()`.
+   *
+   * It makes no ownership check (`confirmOwnership`): it runs only in batch mode, from `open()`, and
+   * a batch task never commits data through a granular lock. Its 0-byte repair stamps this
+   * instance's epoch, so a granular zombie that later reads the lock is fenced by the newer epoch.
    */
   private def loadLegacy(topicPartition: TopicPartition, partitionKey: String): Either[SinkError, Option[Offset]] =
     // No held epoch: not ours, touch nothing (see `rejectNewerEpoch`).
@@ -1730,12 +1734,16 @@ class IndexManagerV2(
         // This is the cache-miss load-and-populate pattern — consistent with the existing
         // Right(_) branches — not an exception to the no-re-read rule. The no-re-read rule
         // applies to subsequent reads while a commit is in flight; those are unchanged.
+        // A 0-byte token is an empty token, so it is cached only once a master read confirms
+        // ownership (`confirmOwnership`; defence in depth, as only older versions write 0-byte blobs).
         case Left(EmptyFileError(_, eTag)) =>
           logger.warn(
             s"Granular lock for $topicPartition/$partitionKey is a 0-byte poison blob (eTag=$eTag); caching eTag for recovery overwrite",
           )
-          gcPut(topicPartition, partitionKey, GranularCacheEntry(None, eTag))
-          Option.empty[Offset].asRight
+          confirmOwnership(topicPartition, partitionKey, OwnershipCheckTrigger.ZeroByteLoad).map { _ =>
+            gcPut(topicPartition, partitionKey, GranularCacheEntry(None, eTag))
+            Option.empty[Offset]
+          }
 
         // Transient cloud errors (network, throttling): retried by Kafka Connect under RETRY;
         // fail-fast under NOOP/THROW so partially loaded state is never silently swallowed.
@@ -1778,6 +1786,10 @@ class IndexManagerV2(
    * The eTag is resolved from the in-memory cache (never re-read from storage) to preserve
    * the zombie-task fencing invariant. On success the cache is updated with the new offset
    * and eTag so subsequent commits use the fresh fencing token.
+   *
+   * This is the commit path, and it makes no ownership check and no master read: an empty token
+   * was confirmed before it was cached (`confirmOwnership`), and a newer owner's load of the key
+   * changes the version, so this write fails its condition.
    */
   override def updateForPartitionKey(
     topicPartition:  TopicPartition,
@@ -1835,6 +1847,16 @@ class IndexManagerV2(
    * When PendingState is present the pending upload/copy/delete operations are completed (or rolled
    * back) via processPendingOperations before the resolved offset is cached. On failure the cache
    * entry is removed so a later access retries cleanly from storage.
+   *
+   * An empty lock (no committed offset, no pending state) is cached only once `confirmOwnership`
+   * has read the master lock after the take-over write or the read that produced the token: a
+   * take-over of an empty lock (`TakeOver`), including one whose re-read after a lost race found an
+   * empty lock, and a reload of this instance's own empty lock (`Reload`; the retry after a
+   * transient check failure, or the re-read after a create whose response was lost). The decision
+   * is on the version `takeOverGranularLock` returns, the last one read or written, because a
+   * take-over copies the content of the version it overwrites. Every caller reaches this method on
+   * a cache miss (`ensureGranularLock` checks the cache first, and `loadGranularLock` runs only on a
+   * miss), so nothing is cached for the key when the check runs.
    */
   private def resolveAndCacheGranularLock(
     topicPartition: TopicPartition,
@@ -1848,7 +1870,9 @@ class IndexManagerV2(
         case owe @ ObjectWithETag(IndexFile(_, committedOffset, Some(pendingState), _), _) =>
           logger.info(s"Loaded granular lock with PendingState for $topicPartition/$partitionKey, resolving")
           // Seed cache with offset=None and the current eTag so processPendingOperations can
-          // perform conditional writes; the resolved offset replaces None on success
+          // perform conditional writes; the resolved offset replaces None on success.
+          // This seed is not a cached empty token: the lock has a pending state, so, like a lock with
+          // a committed offset, it needs no ownership check (see `confirmOwnership`).
           gcPut(topicPartition, partitionKey, GranularCacheEntry(None, owe.eTag))
           val fnUpdate: (TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]] =
             (tp, co, ps) => updateForPartitionKey(tp, partitionKey, co, ps)
@@ -1862,11 +1886,21 @@ class IndexManagerV2(
             err
           }
 
-        // Clean lock: no crash recovery needed, cache offset and eTag directly
+        // Clean lock: no crash recovery needed. A committed offset is cached directly; an empty lock
+        // only once a master read confirms this instance still owns the partition.
         case owe @ ObjectWithETag(IndexFile(_, committedOffset, None, _), _) =>
-          logger.info(s"Loaded granular lock for $topicPartition/$partitionKey, offset=$committedOffset")
-          gcPut(topicPartition, partitionKey, GranularCacheEntry(committedOffset, owe.eTag))
-          committedOffset.asRight
+          val confirmed =
+            if (committedOffset.nonEmpty) ().asRight[SinkError]
+            else {
+              val trigger =
+                if (owe.eTag != read.eTag) OwnershipCheckTrigger.TakeOver else OwnershipCheckTrigger.Reload
+              confirmOwnership(topicPartition, partitionKey, trigger)
+            }
+          confirmed.map { _ =>
+            logger.info(s"Loaded granular lock for $topicPartition/$partitionKey, offset=$committedOffset")
+            gcPut(topicPartition, partitionKey, GranularCacheEntry(committedOffset, owe.eTag))
+            committedOffset
+          }
       }
 
   /**
@@ -1915,6 +1949,9 @@ class IndexManagerV2(
    * (missing key, 0-byte blob, transient read error) is an unswallowable non-fatal error, as
    * ensureGranularLock's own re-reads are. No failure caches anything or proceeds with a token
    * this instance has not claimed.
+   * It makes no ownership check itself: it returns the last version read or written, and
+   * `resolveAndCacheGranularLock` confirms ownership on that version when it is empty, after the
+   * last read or write here, which is where the check must sit.
    */
   private def takeOverAttempt(
     topicPartition: TopicPartition,
@@ -1985,11 +2022,87 @@ class IndexManagerV2(
    * equal epoch is not enough: with a missing or 0-byte master lock two instances both take the
    * clock-only epoch, so a lock at `mine` with another owner was written by an instance that may
    * still hold its token, and is taken over like an older one.
+   * "Ours" here says only that no take-over write is needed, not that this instance still owns the
+   * partition: an empty lock that passes is still confirmed against the master lock before it is
+   * cached (`confirmOwnership`).
    */
   private def heldByUsOrNewer(lock: IndexFile, mine: Long): Boolean = {
     val epoch = lock.epoch.getOrElse(0L)
     epoch > mine || (epoch == mine && lock.owner == lockOwner)
   }
+
+  /**
+   * The ownership check. Before a load path caches an empty granular-lock token (a lock with no
+   * committed offset and no pending state, a lock this instance just created, or a 0-byte blob),
+   * one read of the master lock must show that this instance still owns the partition: its
+   * `lockUuid`, at an epoch no newer than the one it holds (`masterHeldElsewhere`).
+   *
+   * Without it, a zombie whose key's lock the new owner's GC deleted would recreate the lock under
+   * its old epoch (the create-if-absent proves only that no lock exists, not that the creator still
+   * owns the partition) and commit records the new owner has already written: a token for an empty
+   * lock is the only check its commits have to pass. A lock with a committed offset or a pending
+   * state needs no check: after the new owner's delete only an empty lock can carry a stale epoch.
+   *
+   * The read must follow the last read or write that produced the token, never precede it. If it
+   * follows the new owner's ownership write it sees the new owner. If it precedes it, the token is
+   * for a version that existed before the new owner held the partition, and the new owner's load of
+   * the key changes that version before it writes the key, so this instance's next commit fails.
+   *
+   * The eTag is not compared: this instance's own `preCommit` rewrites the master lock, and that is
+   * not a change of owner. Unlike every other master read, this one changes neither the cached
+   * master eTag nor the seeked offset, so it can never hand a zombie the newer owner's token.
+   * Outcomes, all logged here (callers do not log again), with nothing cached on any `Left`:
+   *  - another owner, or a higher epoch: the partition is marked fenced and the fenced refusal is
+   *    returned, so the task fails at the start of its next `put()`;
+   *  - a missing or 0-byte master lock: fatal, without fencing. `open()` wrote it, so it was deleted
+   *    or corrupted since; retrying fails the same way, and a task restart's `open()` repairs it;
+   *  - any other read error: an unswallowable non-fatal error. The re-delivered record finds this
+   *    instance's own empty lock with nothing cached, and the check runs again;
+   *  - no held epoch: the refusal `heldEpoch` gives, with no read.
+   */
+  private def confirmOwnership(
+    topicPartition: TopicPartition,
+    partitionKey:   String,
+    trigger:        OwnershipCheckTrigger,
+  ): Either[SinkError, Unit] =
+    for {
+      mine <- heldEpoch(topicPartition)
+      bp   <- bucketAndPrefixFn(topicPartition)
+      _     = metrics.incrementGranularLockOwnershipChecks()
+      confirmed <- tryOpen(bp.bucket, generateLockFilePath(connectorTaskId, topicPartition, directoryFileName)) match {
+        case Right(ObjectWithETag(master, _)) if masterHeldElsewhere(master, mine) =>
+          val theirs = master.epoch.getOrElse(0L)
+          val _ = markFenced(
+            topicPartition,
+            mine,
+            s"master lock owner ${master.owner} epoch $theirs, held epoch $mine, at the ownership check after " +
+              s"${trigger.label} of granular lock $partitionKey",
+          )
+          logger.error(
+            s"[${connectorTaskId.show}] Fenced on $topicPartition: the ownership check after ${trigger.label} of " +
+              s"granular lock $partitionKey read a master lock owned by ${master.owner} at epoch $theirs; this " +
+              s"instance's lockUuid $lockOwner, epoch $mine. Nothing was cached.",
+          )
+          fencedRefusal(topicPartition, s"to cache granular lock $partitionKey after ${trigger.label}").asLeft[Unit]
+        case Right(_) => ().asRight[SinkError]
+        case Left(_: FileNotFoundError) | Left(_: EmptyFileError) =>
+          val error = FatalCloudSinkError(
+            s"Master lock for $topicPartition is missing or empty at the ownership check after ${trigger.label} of " +
+              s"granular lock $partitionKey; restart the task so open() repairs it",
+            topicPartition,
+          )
+          logger.error(s"[${connectorTaskId.show}] ${error.message}")
+          (error: SinkError).asLeft[Unit]
+        case Left(err) =>
+          val error = NonFatalCloudSinkError.unswallowable(
+            s"Ownership check after ${trigger.label} of granular lock $topicPartition/$partitionKey failed: " +
+              err.message(),
+            err.toExceptionOption,
+          )
+          logger.error(s"[${connectorTaskId.show}] ${error.message}")
+          (error: SinkError).asLeft[Unit]
+      }
+    } yield confirmed
 
   /**
    * Ensures the granular lock for a partition key has an initial eTag
@@ -2023,31 +2136,37 @@ class IndexManagerV2(
           case Right(objectWithEtag) =>
             resolveAndCacheGranularLock(topicPartition, partitionKey, objectWithEtag).void
 
-          // Lock does not exist yet: create an empty one with NoOverwrite precondition
+          // Lock does not exist yet: create an empty one with NoOverwrite precondition. The create
+          // proves only that no lock existed, not that this instance still owns the partition (the
+          // new owner's GC may have deleted the key's lock), so the token is cached only once a
+          // master read after the create confirms ownership (`confirmOwnership`).
           case Left(_: FileNotFoundError) =>
             val idx = IndexFile(lockOwner, None, None, Some(epoch))
             storageInterface.writeBlobToFile(
               bucketAndPrefix.bucket,
               path,
               NoOverwriteExistingObject(idx),
-            ).map { result =>
-              gcPut(topicPartition, partitionKey, GranularCacheEntry(None, result.eTag))
-              ()
-            }.left.flatMap { _: UploadError =>
-              // NoOverwrite failed: another task likely created the file between our read
-              // and write (TOCTOU race). Re-read to populate the cache instead.
-              logger.info(
-                s"NoOverwriteExistingObject write failed for $topicPartition/$partitionKey, " +
-                  s"re-reading existing lock (likely created by another task)",
-              )
-              tryOpen(bucketAndPrefix.bucket, path) match {
-                case Right(existing) =>
-                  resolveAndCacheGranularLock(topicPartition, partitionKey, existing).void
-                // Transient cloud error on re-read after NoOverwrite race: retried by Kafka Connect
-                // under RETRY; fail-fast under NOOP/THROW to avoid swallowing integrity state.
-                case Left(retryErr) =>
-                  NonFatalCloudSinkError.unswallowable(retryErr.message(), retryErr.toExceptionOption).asLeft
-              }
+            ) match {
+              case Right(result) =>
+                confirmOwnership(topicPartition, partitionKey, OwnershipCheckTrigger.Create).map { _ =>
+                  gcPut(topicPartition, partitionKey, GranularCacheEntry(None, result.eTag))
+                }
+              case Left(_: UploadError) =>
+                // NoOverwrite failed: another task likely created the file between our read and
+                // write (TOCTOU race), or our own create landed with its response lost. Re-read to
+                // populate the cache instead; an empty lock read here is confirmed on that path.
+                logger.info(
+                  s"NoOverwriteExistingObject write failed for $topicPartition/$partitionKey, " +
+                    s"re-reading existing lock (likely created by another task)",
+                )
+                tryOpen(bucketAndPrefix.bucket, path) match {
+                  case Right(existing) =>
+                    resolveAndCacheGranularLock(topicPartition, partitionKey, existing).void
+                  // Transient cloud error on re-read after NoOverwrite race: retried by Kafka Connect
+                  // under RETRY; fail-fast under NOOP/THROW to avoid swallowing integrity state.
+                  case Left(retryErr) =>
+                    NonFatalCloudSinkError.unswallowable(retryErr.message(), retryErr.toExceptionOption).asLeft
+                }
             }
 
           // 0-byte poison blob: residue of Bug B's non-atomic write.
@@ -2059,23 +2178,27 @@ class IndexManagerV2(
               s"Granular lock for $topicPartition/$partitionKey is a 0-byte poison blob (eTag=$eTag); " +
                 s"overwriting via setIfMatch to recover",
             )
+            // The repaired lock is empty: confirmed like a create before it is cached (defence in
+            // depth: only older connector versions write 0-byte blobs).
             val idx = IndexFile(lockOwner, None, None, Some(epoch))
             storageInterface.writeBlobToFile(
               bucketAndPrefix.bucket,
               path,
               ObjectWithETag(idx, eTag),
-            ).map { result =>
-              gcPut(topicPartition, partitionKey, GranularCacheEntry(None, result.eTag))
-              ()
-            }.left.flatMap { _: UploadError =>
-              // 412 on eTag-conditional overwrite: another task won the race and wrote real
-              // content into the previously-empty slot. Re-read to populate the cache.
-              tryOpen(bucketAndPrefix.bucket, path) match {
-                case Right(existing) =>
-                  resolveAndCacheGranularLock(topicPartition, partitionKey, existing).void
-                case Left(retryErr) =>
-                  NonFatalCloudSinkError.unswallowable(retryErr.message(), retryErr.toExceptionOption).asLeft
-              }
+            ) match {
+              case Right(result) =>
+                confirmOwnership(topicPartition, partitionKey, OwnershipCheckTrigger.ZeroByteRepair).map { _ =>
+                  gcPut(topicPartition, partitionKey, GranularCacheEntry(None, result.eTag))
+                }
+              case Left(_: UploadError) =>
+                // 412 on eTag-conditional overwrite: another task won the race and wrote real
+                // content into the previously-empty slot. Re-read to populate the cache.
+                tryOpen(bucketAndPrefix.bucket, path) match {
+                  case Right(existing) =>
+                    resolveAndCacheGranularLock(topicPartition, partitionKey, existing).void
+                  case Left(retryErr) =>
+                    NonFatalCloudSinkError.unswallowable(retryErr.message(), retryErr.toExceptionOption).asLeft
+                }
             }
 
           // Transient storage error: retried by Kafka Connect under RETRY; fail-fast under NOOP/THROW.
@@ -2238,7 +2361,7 @@ class IndexManagerV2(
       loc  <- bucketAndPrefixFn(topicPartition).toOption
       lock <- tryOpen(loc.bucket, generateLockFilePath(connectorTaskId, topicPartition, directoryFileName)).toOption
     } yield (lock, mine)) match {
-      case Some((ObjectWithETag(lock, _), mine)) if lock.owner != lockOwner || lock.epoch.getOrElse(0L) > mine =>
+      case Some((ObjectWithETag(lock, _), mine)) if masterHeldElsewhere(lock, mine) =>
         val _ = markFenced(
           topicPartition,
           mine,
@@ -2258,6 +2381,15 @@ class IndexManagerV2(
         false
       case _ => false
     }
+
+  /**
+   * Whether a master lock read by an instance holding epoch `mine` shows that another instance now
+   * owns the partition: another owner (an equal epoch included, as two instances can both take the
+   * clock-only epoch over a missing or 0-byte master), or a higher epoch. A lower epoch under this
+   * instance's own owner can only be one of its own earlier writes, so it shows no other owner.
+   */
+  private def masterHeldElsewhere(master: IndexFile, mine: Long): Boolean =
+    master.owner != lockOwner || master.epoch.getOrElse(0L) > mine
 
   /** Caches a master-lock version this instance provably wrote itself; see `confirmMasterFenced`. */
   private def adoptOwnMasterWrite(topicPartition: TopicPartition, stored: ObjectWithETag[IndexFile]): Unit = {
@@ -2996,6 +3128,16 @@ object IndexManagerV2 {
   }
 
   case class GranularCacheEntry(offset: Option[Offset], eTag: String)
+
+  /** The load path whose empty granular-lock token an ownership check confirms; names it in logs and fences. */
+  private sealed trait OwnershipCheckTrigger { def label: String }
+  private object OwnershipCheckTrigger {
+    case object Create         extends OwnershipCheckTrigger { val label = "create"        }
+    case object TakeOver       extends OwnershipCheckTrigger { val label = "take-over"     }
+    case object Reload         extends OwnershipCheckTrigger { val label = "reload"        }
+    case object ZeroByteRepair extends OwnershipCheckTrigger { val label = "0-byte repair" }
+    case object ZeroByteLoad   extends OwnershipCheckTrigger { val label = "0-byte load"   }
+  }
 
   /** A fence: the held ownership epoch it was placed against, and why. */
   private final case class Fence(epoch: Long, reason: String)

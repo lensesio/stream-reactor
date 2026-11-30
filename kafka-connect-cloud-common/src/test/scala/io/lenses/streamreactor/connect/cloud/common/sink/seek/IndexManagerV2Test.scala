@@ -139,6 +139,24 @@ class IndexManagerV2Test
         inv.getArguments()(1).asInstanceOf[Seq[ConditionalDelete]]
     }
 
+  /**
+   * Stubs the read of `tp`'s master lock, at its exact path, to return this instance's own master at
+   * `epoch` (the held epoch), so the ownership check made before an empty granular-lock token is
+   * cached confirms. Call it after any wildcard `getBlobAsObject` stub that also matches the master
+   * path: Mockito's last matching stub wins.
+   */
+  private def stubOwnMaster(si: StorageInterface[_], tp: TopicPartition, epoch: Long): Unit = {
+    val path  = IndexManagerV2.generateLockFilePath(connectorTaskId, tp, indexesDirectoryName)
+    val owner = connectorTaskId.lockUuid
+    val _ = when(
+      si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.eq(path))(ArgumentMatchers.eq(indexFileDecoder)),
+    ).thenReturn(Right(ObjectWithETag(IndexFile(owner, None, None, Some(epoch)), "own-master-etag")))
+  }
+
+  /** `stubOwnMaster` at the epoch `im` holds for `tp` after its `open()`. */
+  private def stubOwnMaster(si: StorageInterface[_], im: IndexManagerV2, tp: TopicPartition): Unit =
+    stubOwnMaster(si, tp, im.heldEpochOf(tp).getOrElse(fail(s"no epoch held for $tp")))
+
   /** A storage mock whose master-lock bump write is already stubbed (see [[stubMasterLockBump]]). */
   private def storageMockWithBump(): StorageInterface[_] = {
     val si = mock[StorageInterface[_]]
@@ -1202,6 +1220,7 @@ class IndexManagerV2Test
     )(si, connectorTaskId)
 
     im.open(Set(tp))
+    stubOwnMaster(si, im, tp)
 
     // tryOpen returns FileNotFoundError -- file does not exist yet
     when(
@@ -1699,6 +1718,7 @@ class IndexManagerV2Test
 
     try {
       im.open(Set(tp))
+      stubOwnMaster(si, im, tp)
 
       // tryOpen returns FileNotFoundError for the granular lock -- file does not exist yet
       when(
@@ -1752,6 +1772,7 @@ class IndexManagerV2Test
 
     try {
       im.open(Set(tp))
+      stubOwnMaster(si, im, tp)
 
       // ensureGranularLock seeds the cache with offset = None for an empty lock.
       when(
@@ -4526,6 +4547,7 @@ class IndexManagerV2Test
                                 gcIntervalSeconds = Int.MaxValue,
     )(si, connectorTaskId)
     im.open(Set(tp))
+    stubOwnMaster(si, im, tp)
 
     // Granular lock read returns EmptyFileError
     when(
