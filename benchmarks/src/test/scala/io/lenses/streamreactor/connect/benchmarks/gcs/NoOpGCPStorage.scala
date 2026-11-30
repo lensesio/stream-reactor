@@ -24,6 +24,7 @@ import io.lenses.streamreactor.connect.cloud.common.sink.seek.ObjectProtection
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.ObjectWithETag
 import io.lenses.streamreactor.connect.cloud.common.storage._
 import io.lenses.streamreactor.connect.gcp.storage.storage.GCPStorageFileMetadata
+import io.lenses.streamreactor.connect.gcp.storage.storage.GCPStorageStorageInterface
 
 import java.io.InputStream
 import java.time.Instant
@@ -149,8 +150,8 @@ class NoOpGCPStorage(simulatedLatencyMillis: Long = 0L) extends StorageInterface
     files.map(_ => DeleteOutcome.Deleted)
   }
 
-  // GCS deletes one object per request.
-  override def conditionalDeleteIsBatched: Boolean = false
+  // As GCS: up to one HTTP batch request's worth of conditional deletes per call.
+  override def conditionalDeleteMaxObjects: Int = GCPStorageStorageInterface.MaxDeletesPerBatchRequest
 
   override def mvFile(
     oldBucket: String,

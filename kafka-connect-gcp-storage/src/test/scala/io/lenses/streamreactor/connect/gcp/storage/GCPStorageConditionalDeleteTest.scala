@@ -161,7 +161,7 @@ class GCPStorageConditionalDeleteTest extends AnyFunSuite with Matchers with Eit
     val forbidden = new StorageException(403, "forbidden")
     val stub      = new StubStorage(handles = Seq(deleted, missing, erred(412), erred(404), erred(forbidden)))
     val si        = storage(stub.client)
-    si.conditionalDeleteIsBatched shouldBe true
+    si.conditionalDeleteMaxObjects shouldBe 100
 
     val outcomes =
       si.deleteFilesIfMatch(bucket, conditional("a" -> "1", "b" -> "2", "c" -> "3", "d" -> "4", "e" -> "5"))

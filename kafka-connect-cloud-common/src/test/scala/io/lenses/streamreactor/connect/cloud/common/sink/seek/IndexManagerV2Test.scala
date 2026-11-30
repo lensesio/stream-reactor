@@ -1884,18 +1884,26 @@ class IndexManagerV2Test
     }
   }
 
-  test("drainGcQueue batches deletes according to gcBatchSize on a store that deletes many objects per request") {
-    val tp              = Topic("topic1").withPartition(0)
-    val bucketAndPrefix = CloudLocation("bucket", "prefix".some)
-
+  /**
+   * Loads `keyCount` granular locks of one partition below the master floor, queues them all for GC
+   * with one `cleanUpObsoleteLocks`, drains once, and returns the number of locks in each
+   * conditional delete call, in order.
+   */
+  private def lockDeleteCallSizes(keyCount: Int, gcBatchSize: Int, maxObjects: Int): Seq[Int] = {
+    val tp = Topic("topic1").withPartition(0)
     val si = storageMockWithBump()
-    when(si.conditionalDeleteIsBatched).thenReturn(true)
-    when(bucketAndPrefixFn(any[TopicPartition])).thenReturn(Right(bucketAndPrefix))
+    when(si.conditionalDeleteMaxObjects).thenReturn(maxObjects)
+    when(bucketAndPrefixFn(any[TopicPartition])).thenReturn(Right(CloudLocation("bucket", "prefix".some)))
     when(si.pathExists(anyString(), anyString())).thenReturn(Right(false))
     when(si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.endsWith("0.lock"))(
       ArgumentMatchers.eq(indexFileDecoder),
     ))
       .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(100)), None), "etag")))
+    // Key names end in a letter, so their lock paths never match the master lock's "0.lock" stub.
+    when(si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.contains("/0/key-"))(
+      ArgumentMatchers.eq(indexFileDecoder),
+    ))
+      .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(10)), None), "etag-key")))
     stubDeletesSucceed(si)
 
     val im = new IndexManagerV2(
@@ -1903,45 +1911,35 @@ class IndexManagerV2Test
       pendingOperationsProcessors,
       indexesDirectoryName,
       gcIntervalSeconds = Int.MaxValue,
-      gcBatchSize       = 2,
+      gcBatchSize       = gcBatchSize,
     )(si, connectorTaskId)
-
     try {
       im.open(Set(tp))
-
-      // Load 3 granular locks: 2 obsolete (below threshold) and 1 current (above threshold)
-      Seq("pk-old-1", "pk-old-2").foreach { pk =>
-        when(
-          si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.contains(s"/0/$pk.lock"))(
-            ArgumentMatchers.eq(indexFileDecoder),
-          ),
-        )
-          .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(10)), None), s"etag-$pk")))
-        im.getSeekedOffsetForPartitionKey(tp, pk) shouldBe Right(Some(Offset(10)))
+      (1 to keyCount).foreach { n =>
+        im.getSeekedOffsetForPartitionKey(tp, s"key-$n-x") shouldBe Right(Some(Offset(10)))
       }
-      when(
-        si.getBlobAsObject[IndexFile](anyString(), ArgumentMatchers.contains(s"/0/pk-current.lock"))(
-          ArgumentMatchers.eq(indexFileDecoder),
-        ),
-      )
-        .thenReturn(Right(ObjectWithETag(IndexFile("lockOwner", Some(Offset(200)), None), "etag-current")))
-      im.getSeekedOffsetForPartitionKey(tp, "pk-current") shouldBe Right(Some(Offset(200)))
-
-      im.granularCacheSize shouldBe 3
-
-      val result = im.cleanUpObsoleteLocks(tp, Offset(100), Set.empty)
-      result shouldBe Right(())
-
-      // 2 obsolete items evicted from cache, 1 current remains
-      im.granularCacheSize shouldBe 1
-
+      im.cleanUpObsoleteLocks(tp, Offset(100), Set.empty) shouldBe Right(())
+      im.gcQueueSize shouldBe keyCount
       im.drainGcQueue()
-
-      // With gcBatchSize=2 and 2 items, one delete request should be sent (batch of 2)
-      deleteCalls(si) should have size 1
+      conditionalDeleteCalls(si).map(_.size)
     } finally {
       im.close()
     }
+  }
+
+  test("drainGcQueue caps each lock delete call at the store's limit when gcBatchSize is larger") {
+    // GCS: one call is one HTTP batch request of at most 100.
+    lockDeleteCallSizes(keyCount = 250, gcBatchSize = 1000, maxObjects = 100) shouldBe Seq(100, 100, 50)
+    // S3 with batch delete on: no DeleteObjects over 1000 keys, whatever gc.batch.size says.
+    lockDeleteCallSizes(keyCount = 2500, gcBatchSize = 5000, maxObjects = 1000) shouldBe Seq(1000, 1000, 500)
+  }
+
+  test("drainGcQueue chunks lock deletes by gcBatchSize when it is below the store's limit") {
+    lockDeleteCallSizes(keyCount = 25, gcBatchSize = 10, maxObjects = 100) shouldBe Seq(10, 10, 5)
+  }
+
+  test("drainGcQueue sends one lock per call to a store that deletes one object per request") {
+    lockDeleteCallSizes(keyCount = 3, gcBatchSize = 1000, maxObjects = 1) shouldBe Seq(1, 1, 1)
   }
 
   test("close() performs final drain of queued GC items") {

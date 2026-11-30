@@ -84,10 +84,10 @@ class StorageInterfaceWithMetricsTest
     throwOnGetBlob:       Option[Throwable]                                                       = None,
     throwOnListKeys:      Option[Throwable]                                                       = None,
     throwOnListMeta:      Option[Throwable]                                                       = None,
-    batched:              Boolean                                                                 = false,
+    maxObjects:           Int                                                                     = 1,
   ) extends StorageInterface[StubFileMetadata] {
 
-    override def conditionalDeleteIsBatched: Boolean = batched
+    override def conditionalDeleteMaxObjects: Int = maxObjects
 
     private def orThrow[A](maybeThrow: Option[Throwable], value: => A): A =
       maybeThrow.fold(value)(t => throw t)
@@ -225,15 +225,11 @@ class StorageInterfaceWithMetricsTest
     metrics.getStorageDeleteErrorsTotal shouldBe 1L
   }
 
-  test("conditionalDeleteIsBatched is the delegate's") {
-    new StorageInterfaceWithMetrics(new StubStorageInterface(batched = false),
-                                    metrics,
-    ).conditionalDeleteIsBatched shouldBe
-      false
-    new StorageInterfaceWithMetrics(new StubStorageInterface(batched = true),
-                                    metrics,
-    ).conditionalDeleteIsBatched shouldBe
-      true
+  test("conditionalDeleteMaxObjects is the delegate's") {
+    Seq(1, 100, 1000).foreach { limit =>
+      new StorageInterfaceWithMetrics(new StubStorageInterface(maxObjects = limit), metrics)
+        .conditionalDeleteMaxObjects shouldBe limit
+    }
   }
 
   test("deleteFilesIfMatch passes outcomes through; a refusal on version or a missing object is no storage error") {

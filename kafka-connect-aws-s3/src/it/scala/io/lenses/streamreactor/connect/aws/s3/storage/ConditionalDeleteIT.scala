@@ -270,7 +270,7 @@ class ConditionalDeleteIT extends AnyFunSuite with Matchers with EitherValues wi
       val stale   = staleToken(bucket, s"$prefix/changed")
       val si      = storage(batchDelete)
       // With batch delete on, the three entries go out as one DeleteObjects request.
-      si.conditionalDeleteIsBatched shouldBe batchDelete
+      si.conditionalDeleteMaxObjects shouldBe (if (batchDelete) 1000 else 1)
 
       val outcomes = si.deleteFilesIfMatch(
         bucket,

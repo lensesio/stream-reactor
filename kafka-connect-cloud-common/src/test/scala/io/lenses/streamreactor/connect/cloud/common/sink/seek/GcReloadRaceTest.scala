@@ -46,7 +46,7 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
   test(
     "on a store that deletes many objects per request, a key reloaded while an earlier GC chunk is being deleted keeps its lock and commits",
   ) {
-    val h = new TwoInstanceHarness(gcBatchSize = 1, batchedConditionalDeletes = true)
+    val h = new TwoInstanceHarness(gcBatchSize = 1, conditionalDeleteMaxObjects = IndexManagerV2.DefaultGcBatchSize)
     try {
       val first  = "date=2024-01-01"
       val second = "date=2024-01-02"
@@ -197,7 +197,7 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
   ) {
     // Default batch size: both queued keys land in one chunk, so one delete call covers both and
     // the reclaim filter runs once, before that call.
-    val h = new TwoInstanceHarness(batchedConditionalDeletes = true)
+    val h = new TwoInstanceHarness(conditionalDeleteMaxObjects = IndexManagerV2.DefaultGcBatchSize)
     try {
       val earlier = "date=2024-01-01" // queued for GC first
       val later   = "date=2024-01-02" // queued for GC second, reloaded during the earlier key's delete

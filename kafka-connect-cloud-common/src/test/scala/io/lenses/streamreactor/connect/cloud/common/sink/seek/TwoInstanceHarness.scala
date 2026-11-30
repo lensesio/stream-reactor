@@ -42,20 +42,20 @@ import java.util.concurrent.atomic.AtomicLong
  * minimum object age, so a test ages an object past it with `storage.setLastModified`.
  * `contentETags` makes the shared store derive eTags from the bytes written (see
  * `InMemoryStorageInterface`). `sweepMaxReads` is the orphan sweep's per-cycle GET budget;
- * `gcBatchSize` is the GC drain's delete chunk size; `batchedConditionalDeletes` makes the store
- * report its conditional deletes as one request per call, as S3 with batch delete on does, so the
- * drain sends `.lock` items `gcBatchSize` at a time rather than one at a time.
+ * `gcBatchSize` is the GC drain's delete chunk size; `conditionalDeleteMaxObjects` is how many
+ * objects the store says one conditional delete request covers (1 by default; 1000 as S3 with batch
+ * delete on, 100 as GCS), so the drain sends `.lock` items in chunks of the smaller of the two.
  */
 final class TwoInstanceHarness(
-  instanceCount:             Int        = 2,
-  commitMode:                CommitMode = CommitMode.Default,
-  sweepEnabled:              Boolean    = false,
-  sweepSeconds:              Int        = Int.MaxValue,
-  gcSeconds:                 Int        = Int.MaxValue,
-  contentETags:              Boolean    = false,
-  sweepMaxReads:             Int        = IndexManagerV2.DefaultGcSweepMaxReads,
-  gcBatchSize:               Int        = IndexManagerV2.DefaultGcBatchSize,
-  batchedConditionalDeletes: Boolean    = false,
+  instanceCount:               Int        = 2,
+  commitMode:                  CommitMode = CommitMode.Default,
+  sweepEnabled:                Boolean    = false,
+  sweepSeconds:                Int        = Int.MaxValue,
+  gcSeconds:                   Int        = Int.MaxValue,
+  contentETags:                Boolean    = false,
+  sweepMaxReads:               Int        = IndexManagerV2.DefaultGcSweepMaxReads,
+  gcBatchSize:                 Int        = IndexManagerV2.DefaultGcBatchSize,
+  conditionalDeleteMaxObjects: Int        = 1,
   // Per-instance commit modes, by index; instances past its end use `commitMode`.
   commitModes: Seq[CommitMode] = Seq.empty,
 ) extends AutoCloseable {
@@ -66,7 +66,7 @@ final class TwoInstanceHarness(
   val connectorName:     String = "ownership-two-instance"
 
   val storage: InMemoryStorageInterface =
-    new InMemoryStorageInterface(contentETags = contentETags, batchedConditionalDeletes = batchedConditionalDeletes)
+    new InMemoryStorageInterface(contentETags = contentETags, conditionalDeleteMaxObjects = conditionalDeleteMaxObjects)
 
   /** Shared wall clock (epoch millis) handed to every instance; tests set it explicitly. */
   val clock: AtomicLong = new AtomicLong(1000L)

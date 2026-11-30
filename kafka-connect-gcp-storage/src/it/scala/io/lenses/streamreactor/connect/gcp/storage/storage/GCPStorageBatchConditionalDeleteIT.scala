@@ -58,11 +58,13 @@ class GCPStorageBatchConditionalDeleteIT extends GCPProxyContainerTest with Matc
     }
 
     entries should have size total.toLong
-    storageInterface.conditionalDeleteIsBatched shouldBe true
+    storageInterface.conditionalDeleteMaxObjects shouldBe 100
 
     val outcomes = storageInterface.deleteFilesIfMatch(BucketName, entries)
 
-    info(s"outcomes: ${outcomes.count(_ == DeleteOutcome.Deleted)} deleted, ${outcomes.count(_ == DeleteOutcome.NotFound)} not found")
+    info(
+      s"outcomes: ${outcomes.count(_ == DeleteOutcome.Deleted)} deleted, ${outcomes.count(_ == DeleteOutcome.NotFound)} not found",
+    )
     outcomes shouldBe expected
     storageInterface.listKeysRecursive(BucketName, Some(prefix)).value shouldBe None
   }

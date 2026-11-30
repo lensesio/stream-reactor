@@ -305,8 +305,8 @@ class AwsS3StorageInterface(
       files.map(f => deleteObjectIfMatch(bucket, f.path, f.eTag))
     else batchDeleteFilesIfMatch(bucket, files)
 
-  /** One `DeleteObjects` request per call when batch delete is on; one `DeleteObject` per object otherwise. */
-  override def conditionalDeleteIsBatched: Boolean = batchDelete
+  /** Up to 1000 keys per `DeleteObjects` request when batch delete is on; one `DeleteObject` per object otherwise. */
+  override def conditionalDeleteMaxObjects: Int = if (batchDelete) DeleteObjectsMaxKeys else 1
 
   private def deleteObjectIfMatch(bucket: String, file: String, eTag: String): DeleteOutcome =
     Try {
@@ -355,6 +355,8 @@ class AwsS3StorageInterface(
 
   private val NoSuchKeyCode          = "NoSuchKey"
   private val PreconditionFailedCode = "PreconditionFailed"
+  // The most keys S3 accepts in one DeleteObjects request.
+  private val DeleteObjectsMaxKeys = 1000
 
   private def loopDeleteFiles(bucket: String, files: Seq[String]): Either[FileDeleteError, Unit] = Try {
     for (f <- files) {

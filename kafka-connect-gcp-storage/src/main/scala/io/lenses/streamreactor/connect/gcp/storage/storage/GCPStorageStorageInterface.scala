@@ -528,8 +528,8 @@ class GCPStorageStorageInterface(
    * not a generation fails and is not queued.
    *
    * The SDK sends the batch as HTTP batch requests of up to 100 deletes, one after another. The GC
-   * drain therefore hands GCS whole `gc.batch.size` chunks, and its reclaim filter runs once per
-   * chunk, not per object.
+   * drain hands GCS at most `conditionalDeleteMaxObjects` (100) per call, so each call is one
+   * request and its reclaim filter runs right before each request.
    *
    * Outcomes are read per handle, in input order, so a submit that fails partway keeps every
    * completed result; only the objects with no result fail with the submit error. A batch submit is
@@ -548,10 +548,10 @@ class GCPStorageStorageInterface(
   }
 
   /**
-   * True: one call is one `StorageBatch`, with no reclaim re-check between its objects (see
+   * One HTTP batch request's worth: a call of up to this many objects is one request (see
    * `deleteFilesIfMatch`).
    */
-  override def conditionalDeleteIsBatched: Boolean = true
+  override def conditionalDeleteMaxObjects: Int = GCPStorageStorageInterface.MaxDeletesPerBatchRequest
 
   /** Queues every object, submits once, and returns one outcome per object, in order. Never throws. */
   private def deleteInOneBatch(bucket: String, objects: Seq[(String, Long)]): Seq[DeleteOutcome] =
@@ -649,4 +649,13 @@ class GCPStorageStorageInterface(
       logger.debug(s"[${connectorTaskId.show}] Touched file $bucket/$path to update lastModified timestamp")
     }.toEither.leftMap(ex => FileTouchError(ex, path)).void
 
+}
+
+object GCPStorageStorageInterface {
+
+  /**
+   * The most operations the SDK puts in one HTTP batch request (`HttpStorageRpc` `MAX_BATCH_SIZE`,
+   * private in the SDK). A larger `StorageBatch` goes out as several requests, one after another.
+   */
+  val MaxDeletesPerBatchRequest: Int = 100
 }

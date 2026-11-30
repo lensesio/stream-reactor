@@ -183,7 +183,7 @@ class GcConditionalDeleteTest extends AnyFunSuite with Matchers with EitherValue
   test(
     "on a store that deletes many objects per request, GC deletes of many keys go out as one conditional request per batch, each key with its own token",
   ) {
-    val h = new TwoInstanceHarness(batchedConditionalDeletes = true)
+    val h = new TwoInstanceHarness(conditionalDeleteMaxObjects = IndexManagerV2.DefaultGcBatchSize)
     try {
       val keys   = threeQueuedKeysOneRewritten(h)
       val before = h.storage.deleteFilesIfMatchCalls

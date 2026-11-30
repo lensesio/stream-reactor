@@ -67,9 +67,9 @@ class RetryingStorageInterfaceTest extends AnyFunSuiteLike with Matchers with Be
     val deleteIfMatchCallCount: AtomicInteger = new AtomicInteger(0)
     var deleteIfMatchOutcome: DeleteOutcome =
       DeleteOutcome.Failed(FileDeleteError(new SocketException("Connection reset"), "f"))
-    var batched: Boolean = false
+    var maxObjects: Int = 1
 
-    override def conditionalDeleteIsBatched: Boolean = batched
+    override def conditionalDeleteMaxObjects: Int = maxObjects
 
     override def deleteFilesIfMatch(bucket: String, files: Seq[ConditionalDelete]): Seq[DeleteOutcome] = {
       deleteIfMatchCallCount.incrementAndGet()
@@ -221,12 +221,12 @@ class RetryingStorageInterfaceTest extends AnyFunSuiteLike with Matchers with Be
     metrics.getCommitRetriesTotal shouldBe 0L
   }
 
-  test("conditionalDeleteIsBatched is the delegate's") {
+  test("conditionalDeleteMaxObjects is the delegate's") {
     val stub     = new CountingStorageInterface(mvResults = Iterator.empty, deleteResults = Iterator.empty)
     val retrying = new RetryingStorageInterface(stub, immediateConfig, alwaysTransient, metrics)
-    retrying.conditionalDeleteIsBatched shouldBe false
-    stub.batched = true
-    retrying.conditionalDeleteIsBatched shouldBe true
+    retrying.conditionalDeleteMaxObjects shouldBe 1
+    stub.maxObjects = 100
+    retrying.conditionalDeleteMaxObjects shouldBe 100
   }
 
   test("deleteFilesIfMatch is delegated once, without retry, whatever its outcomes") {

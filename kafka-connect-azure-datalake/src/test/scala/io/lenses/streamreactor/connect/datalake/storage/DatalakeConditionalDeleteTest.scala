@@ -140,7 +140,7 @@ class DatalakeConditionalDeleteTest extends AnyFunSuite with Matchers with Eithe
     )
     outcomes(5) shouldBe a[DeleteOutcome.Failed]
     f.sentDeletes.toSeq shouldBe Seq("a", "b", "c", "d", "e", "g").map(p => p -> s"etag-$p")
-    f.storage.conditionalDeleteIsBatched shouldBe false
+    f.storage.conditionalDeleteMaxObjects shouldBe 1
     // Only an ambiguous 412 costs an existence check.
     f.existsChecks.toSeq shouldBe Seq("c", "d")
   }

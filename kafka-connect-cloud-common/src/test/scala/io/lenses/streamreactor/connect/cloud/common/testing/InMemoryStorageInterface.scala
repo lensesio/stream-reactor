@@ -62,17 +62,17 @@ import scala.jdk.CollectionConverters._
  *    deletes, a mismatch is a precondition failure (nothing deleted),
  *    a missing key is "not found" (`deleteFile` reports it as success, so replay is idempotent).
  *    `deleteFiles` is unconditional. `deleteFilesIfMatch` applies one object at a time; it reports
- *    itself batched (`conditionalDeleteIsBatched`) only with `batchedConditionalDeletes`, so a test
- *    can drive a caller as against S3 with batch delete on.
+ *    `conditionalDeleteMaxObjects` as given (default 1), so a test can drive a caller as against a
+ *    store that sends many objects per request (S3 with batch delete on: 1000, GCS: 100).
  *
  * Crash injection is via [[arm]]: tests register one-shot `Hook` instances that fire on the
  * next matching write/upload/move/delete and are then consumed. Hooks default to none, so
  * happy-path scenarios need no setup.
  */
 class InMemoryStorageInterface(
-  systemName:                String  = "in-memory",
-  contentETags:              Boolean = false,
-  batchedConditionalDeletes: Boolean = false,
+  systemName:                               String  = "in-memory",
+  contentETags:                             Boolean = false,
+  override val conditionalDeleteMaxObjects: Int     = 1,
 ) extends StorageInterface[FakeFileMetadata] {
 
   private val store: ConcurrentHashMap[(String, String), StoredBlob] =
@@ -324,8 +324,6 @@ class InMemoryStorageInterface(
           }
         }
       }
-
-  override def conditionalDeleteIsBatched: Boolean = batchedConditionalDeletes
 
   /** Number of `deleteFilesIfMatch` calls (requests), whatever they contained. */
   def deleteFilesIfMatchCalls: Int = deletesIfMatch.get()

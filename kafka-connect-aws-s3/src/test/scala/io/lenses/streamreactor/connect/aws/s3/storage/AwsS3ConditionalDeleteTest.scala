@@ -120,15 +120,15 @@ class AwsS3ConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
     storage(s3, batchDelete = false).deleteFile(bucket, "tmp/a", "e").left.value.exception shouldBe accessDenied
   }
 
-  // ---- conditionalDeleteIsBatched ---------------------------------------------------------
+  // ---- conditionalDeleteMaxObjects ---------------------------------------------------------
 
-  test("conditionalDeleteIsBatched is true only with batch delete on, as the requests sent show") {
+  test("conditionalDeleteMaxObjects is 1000 with batch delete on and 1 with it off, as the requests sent show") {
     val two = Seq(ConditionalDelete("a", "ea"), ConditionalDelete("b", "eb"))
 
     val off = client()
     Mockito.doReturn(DeleteObjectResponse.builder().build()).when(off).deleteObject(anyDelete())
     val perObject = storage(off, batchDelete = false)
-    perObject.conditionalDeleteIsBatched shouldBe false
+    perObject.conditionalDeleteMaxObjects shouldBe 1
     perObject.deleteFilesIfMatch(bucket, two) shouldBe Seq(DeleteOutcome.Deleted, DeleteOutcome.Deleted)
     sentDeletes(off, 2).map(_.key()) shouldBe Seq("a", "b")
     Mockito.verify(off, Mockito.never()).deleteObjects(anyDeletes())
@@ -140,7 +140,7 @@ class AwsS3ConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
       ).build(),
     ).when(on).deleteObjects(anyDeletes())
     val batched = storage(on, batchDelete = true)
-    batched.conditionalDeleteIsBatched shouldBe true
+    batched.conditionalDeleteMaxObjects shouldBe 1000
     batched.deleteFilesIfMatch(bucket, two) shouldBe Seq(DeleteOutcome.Deleted, DeleteOutcome.Deleted)
     sentBatch(on).delete().objects().asScala.map(_.key()) shouldBe Seq("a", "b")
     Mockito.verify(on, Mockito.never()).deleteObject(anyDelete())
