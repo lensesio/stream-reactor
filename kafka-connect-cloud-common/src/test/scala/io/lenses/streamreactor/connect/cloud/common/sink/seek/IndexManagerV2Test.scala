@@ -1981,8 +1981,8 @@ class IndexManagerV2Test
       val calls = conditionalDeleteCalls(si).map(_.map(_.path))
       calls.flatten.count(_.contains("key-a-x")) shouldBe 2
       calls.foreach(call => call.distinct shouldBe call)
-      // Queued as [a, b, a]: the second a starts a new call.
-      calls.map(_.size) shouldBe Seq(2, 1)
+      // Two calls whatever order the cache queues a and b in: [a, b] then [a], or [a] then [a, b].
+      calls.map(_.size).sorted shouldBe Seq(1, 2)
     } finally {
       im.close()
     }
