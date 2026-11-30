@@ -89,6 +89,55 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
   }
 
   test(
+    "a key past the store's per-request limit sits in a later chunk of the same GC batch, so a reload while the first chunk is deleted keeps its lock and commits",
+  ) {
+    // Default batch size (1000) holds all three keys, but the store sends at most two per request
+    // (as GCS sends at most 100), so the drain splits them into [first, second] and [third].
+    val h = new TwoInstanceHarness(conditionalDeleteMaxObjects = 2)
+    try {
+      val first  = "date=2024-01-01"
+      val second = "date=2024-01-02"
+      val third  = "date=2024-01-03"
+      h.a.open(Set(tp)).value
+      // Queued one after the other, so the drain takes them in this order.
+      Seq(first -> 5L, second -> 15L, third -> 25L).zipWithIndex.foreach {
+        case ((key, offset), n) =>
+          val floor = (n + 1) * 10L + 20L
+          h.a.ensureGranularLock(tp, key).value
+          h.a.updateForPartitionKey(tp, key, Some(Offset(offset)), None).value
+          h.a.updateMasterLock(tp, Offset(floor)).value
+          h.a.cleanUpObsoleteLocks(tp, Offset(floor), Set.empty).value
+      }
+      h.a.gcQueueSize shouldBe 3
+
+      // A record for the third key arrives while the first chunk is being deleted.
+      h.storage.arm(
+        OnDeleteAt(
+          h.bucket,
+          h.granularLockPath(tp, first),
+          () => {
+            h.a.getSeekedOffsetForPartitionKey(tp, third).value shouldBe Some(Offset(25))
+            ()
+          },
+        ),
+      )
+
+      h.a.drainGcQueue()
+
+      h.storage.pathExists(h.bucket, h.granularLockPath(tp, first)).value shouldBe false
+      h.storage.pathExists(h.bucket, h.granularLockPath(tp, second)).value shouldBe false
+      h.readLock(h.granularLockPath(tp, third)).value.wrappedObject.committedOffset shouldBe Some(Offset(25))
+      h.a.updateForPartitionKey(tp, third, Some(Offset(55)), None).value shouldBe Some(Offset(55))
+      h.readLock(h.granularLockPath(tp, third)).value.wrappedObject.committedOffset shouldBe Some(Offset(55))
+      h.a.gcQueueSize shouldBe 0
+      h.metrics(0).getGcLocksDeleted shouldBe 2L
+      h.metrics(0).getGcLocksSkippedReclaimed shouldBe 1L
+      // The second chunk held only the reclaimed key, so it was never sent.
+      h.storage.deleteFilesIfMatchCalls shouldBe 1
+    } finally h.close()
+  }
+
+  test(
     "on a store that deletes one object per request, a key reloaded while an earlier key of the same batch is deleted keeps its lock and commits",
   ) {
     // Default batch size: both keys fit in one batch of the drain.
