@@ -153,8 +153,11 @@ trait StorageInterface[SM <: FileMetadata] extends ResultProcessors {
    * The most objects, with distinct paths, that one [[deleteFilesIfMatch]] call sends as a single
    * storage request. At least 1; 1 means the store sends one request per object. A caller that must
    * re-check something right before every storage request hands the store at most this many objects
-   * per call. A larger call is still accepted: the store then sends several requests, one after
-   * another, with no chance for the caller to re-check between them.
+   * per call, each path at most once. What a larger call does is store-specific: GCS splits it into
+   * several requests, sent one after another with no chance for the caller to re-check between them;
+   * S3 with batch delete on sends one `DeleteObjects`, which S3 rejects above 1000 keys, so every
+   * object in it fails. A call that repeats a path is also store-specific: S3 then sends one
+   * request per object.
    */
   def conditionalDeleteMaxObjects: Int
 
