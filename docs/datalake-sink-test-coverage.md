@@ -450,7 +450,7 @@ The shared `CloudPlatformEmulatorSuite` trait wires container lifecycle and prov
 
 ### Real-cloud conditional-delete checks
 
-The conditional-delete contract (`deleteFilesIfMatch`, `deleteFile`, `conditionalDeleteIsBatched`) and the granular commit chain can be checked against real AWS S3, GCS and ADLS Gen2 with one sbt command per cloud. The target and the credentials are ScalaTest config-map arguments, passed after `--` on the `testOnly` command as `-D<name>=<value>`:
+The conditional-delete contract (`deleteFilesIfMatch`, `deleteFile`, `conditionalDeleteMaxObjects`) and the granular commit chain can be checked against real AWS S3, GCS and ADLS Gen2 with one sbt command per cloud. The target and the credentials are ScalaTest config-map arguments, passed after `--` on the `testOnly` command as `-D<name>=<value>`:
 
 - Without arguments (and without the fallback env vars below), CI and a plain `sbt it:test` never touch a cloud account. No cloud client is built.
   - [`ConditionalDeleteIT`](../kafka-connect-aws-s3/src/it/scala/io/lenses/streamreactor/connect/aws/s3/storage/ConditionalDeleteIT.scala) (S3) runs on the Floci emulator, and its real-cloud-only cases report as canceled.
@@ -538,7 +538,7 @@ CONDITIONAL_DELETE_IT_ADLS_CONNECTION_STRING='<connection string>' \
 What they assert:
 
 - **S3**, with batch delete off (`DeleteObject` + `If-Match`) and on (`DeleteObjects` with a per-object `ETag`):
-  - a match is `Deleted`, a stale ETag is `PreconditionFailed` and the object is kept, a missing key is `NotFound`. With batch delete on, the three go out as one `DeleteObjects` request and `conditionalDeleteIsBatched` is `true`; on AWS S3 its outcomes are printed before the assertion;
+  - a match is `Deleted`, a stale ETag is `PreconditionFailed` and the object is kept, a missing key is `NotFound`. With batch delete on, the three go out as one `DeleteObjects` request and `conditionalDeleteMaxObjects` is 1000 (1 with it off); on AWS S3 its outcomes are printed before the assertion;
   - `deleteFile` deletes by path whatever the token, and a missing object is success;
   - an unconditional `deleteFiles` batch with a missing key succeeds.
 

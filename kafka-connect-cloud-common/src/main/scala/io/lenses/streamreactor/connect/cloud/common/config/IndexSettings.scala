@@ -62,8 +62,9 @@ trait IndexConfigKeys extends WithConnectorPrefix {
 
   val GC_BATCH_SIZE = s"$connectorPrefix.indexes.gc.batch.size"
   private val GC_BATCH_SIZE_DOC =
-    s"Maximum number of lock file paths to delete in a single batched cloud API call during background garbage collection. " +
-      s"Matches S3 DeleteObjects limit of 1000 by default. GCS and Azure handle arbitrary sizes."
+    s"Maximum number of paths to delete in a single cloud API call during background garbage collection. " +
+      s"Lock file deletes are further capped at what the store sends as one request: 1000 on S3 with batch delete " +
+      s"(the DeleteObjects limit), 100 on GCS (one HTTP batch request), and 1 on Azure and on S3 with separate deletes."
   private val GC_BATCH_SIZE_DEFAULT = IndexManagerV2.DefaultGcBatchSize
 
   val GC_SWEEP_ENABLED = s"$connectorPrefix.indexes.gc.sweep.enabled"
