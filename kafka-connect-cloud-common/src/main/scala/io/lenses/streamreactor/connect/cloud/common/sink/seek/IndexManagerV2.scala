@@ -1377,8 +1377,9 @@ class IndexManagerV2(
    * resolves any in-flight chain and bumps each clean lock's eTag (fencing a granular zombie
    * that might still be running). Batch-mode dedup no longer consults these locks at all (see
    * `batchDedupFloor`) -- they are fenced/deleted purely so a granular zombie cannot write a
-   * final path using a stale token (the one residual this PR documents: a granular zombie
-   * creating a brand-new key after this snapshot, mitigated by the stop-first migration
+   * final path using a stale token (the documented residual: a granular zombie committing under
+   * a key this snapshot did not fence -- a brand-new key created after the snapshot, or any key
+   * when the LIST or that key's fence failed -- mitigated by the stop-first migration
    * procedure).
    *
    * Once every lock on the TP has been resolved, they are deleted immediately alongside the
@@ -1388,7 +1389,7 @@ class IndexManagerV2(
    * Entirely best-effort and NEVER fails `open()`: a LIST failure, or a single lock that could
    * not be resolved (e.g. it is still racing a live granular zombie), is logged and retried on
    * the next `open()` of this TP (next rebalance/restart). This is safe because the only thing
-   * that depends on this succeeding is the residual zombie-writes-a-new-key window above, not
+   * that depends on this succeeding is the residual unfenced-key window above, not
    * the no-loss/no-duplication invariants.
    *
    * Short-circuits via `legacyResolved` once a prior `open()` in this task's lifetime confirmed
