@@ -270,4 +270,33 @@ class AwsS3ConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
 
     storage(s3, batchDelete = true).deleteFiles(bucket, Seq("a", "b")) shouldBe Right(())
   }
+
+  test("deleteFiles with batch delete refuses more than 1000 paths and sends nothing") {
+    val s3    = client()
+    val paths = (1 to 1001).map(i => s"tmp/$i")
+
+    val error = storage(s3, batchDelete = true).deleteFiles(bucket, paths).left.value
+    error.exception.getMessage should include("at most 1000 keys; got 1001")
+    error.fileName shouldBe "1001 paths, first tmp/1"
+    Mockito.verify(s3, Mockito.never()).deleteObjects(anyDeletes())
+  }
+
+  test("deleteFiles with batch delete sends exactly 1000 paths as one DeleteObjects") {
+    val s3 = client()
+    Mockito.doReturn(DeleteObjectsResponse.builder().build()).when(s3).deleteObjects(anyDeletes())
+    val paths = (1 to 1000).map(i => s"tmp/$i")
+
+    storage(s3, batchDelete = true).deleteFiles(bucket, paths) shouldBe Right(())
+    sentBatch(s3).delete().objects().asScala.map(_.key()) shouldBe paths
+  }
+
+  test("deleteFiles without batch delete sends one DeleteObject per path, with no 1000-path limit") {
+    val s3 = client()
+    Mockito.doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(anyDelete())
+    val paths = (1 to 1001).map(i => s"tmp/$i")
+
+    storage(s3, batchDelete = false).deleteFiles(bucket, paths) shouldBe Right(())
+    sentDeletes(s3, 1001).map(_.key()) shouldBe paths
+    Mockito.verify(s3, Mockito.never()).deleteObjects(anyDeletes())
+  }
 }

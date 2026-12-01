@@ -69,6 +69,8 @@ class AwsS3StorageInterface(
 ) extends StorageInterface[S3FileMetadata]
     with LazyLogging {
 
+  import AwsS3StorageInterface.DeleteObjectsMaxKeys
+
   override def list(
     bucket:     String,
     prefix:     Option[String],
@@ -355,8 +357,6 @@ class AwsS3StorageInterface(
 
   private val NoSuchKeyCode          = "NoSuchKey"
   private val PreconditionFailedCode = "PreconditionFailed"
-  // The most keys S3 accepts in one DeleteObjects request.
-  private val DeleteObjectsMaxKeys = 1000
 
   private def loopDeleteFiles(bucket: String, files: Seq[String]): Either[FileDeleteError, Unit] = Try {
     for (f <- files) {
@@ -373,11 +373,26 @@ class AwsS3StorageInterface(
     case Success(_)  => ().asRight
   }
 
+  /**
+   * With batch delete on, the paths go out as one `DeleteObjects` request; more than
+   * [[AwsS3StorageInterface.DeleteObjectsMaxKeys]] paths is refused with a `Left` before
+   * anything is sent, so callers must chunk. The sink's GC drain and batch sweep chunk at
+   * `gc.batch.size`, which the S3 sink config lowers to that limit when batch delete is on.
+   * With batch delete off, one `DeleteObject` is sent per path, with no limit.
+   */
   override def deleteFiles(bucket: String, files: Seq[String]): Either[FileDeleteError, Unit] =
     if (files.isEmpty) {
       ().asRight
     } else if (!batchDelete) {
       loopDeleteFiles(bucket, files)
+    } else if (files.size > DeleteObjectsMaxKeys) {
+      FileDeleteError(
+        new IllegalArgumentException(
+          s"DeleteObjects accepts at most $DeleteObjectsMaxKeys keys; got ${files.size}. " +
+            s"Split the call into chunks of $DeleteObjectsMaxKeys or fewer.",
+        ),
+        s"${files.size} paths, first ${files.head}",
+      ).asLeft
     } else {
       batchDeleteFiles(bucket, files)
     }
@@ -653,4 +668,10 @@ class AwsS3StorageInterface(
       logger.debug(s"[${connectorTaskId.show}] Touched file $bucket/$path to update lastModified timestamp")
     }.toEither.leftMap(ex => FileTouchError(ex, path)).void
 
+}
+
+object AwsS3StorageInterface {
+
+  // The most keys S3 accepts in one DeleteObjects request.
+  val DeleteObjectsMaxKeys: Int = 1000
 }
