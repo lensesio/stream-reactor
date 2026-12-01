@@ -31,6 +31,16 @@ package io.lenses.streamreactor.connect.gcp.storage
  * limitations under the License.
  */
 import cats.implicits.catsSyntaxOptionId
+import cats.data.NonEmptyList
+import io.lenses.streamreactor.connect.cloud.common.model.Offset
+import io.lenses.streamreactor.connect.cloud.common.model.Topic
+import io.lenses.streamreactor.connect.cloud.common.model.TopicPartition
+import io.lenses.streamreactor.connect.cloud.common.sink.FatalCloudSinkError
+import io.lenses.streamreactor.connect.cloud.common.sink.SinkError
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.CopyOperation
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.FileOperation
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingOperationsProcessors
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingState
 import com.google.api.gax.paging.Page
 import com.google.cloud.ReadChannel
 import com.google.cloud.RestorableState
@@ -59,6 +69,10 @@ import SamplePages.pages
 import cats.implicits.none
 import com.google.cloud.storage.CopyWriter
 import com.google.cloud.storage.Storage.CopyRequest
+import ch.qos.logback.classic.{ Level => LogbackLevel }
+import ch.qos.logback.classic.{ Logger => LogbackLogger }
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import org.mockito.Answers
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchersSugar
@@ -68,6 +82,7 @@ import org.scalatest.EitherValues
 import org.scalatest.OptionValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -79,6 +94,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.OffsetDateTime
+import scala.jdk.CollectionConverters.ListHasAsScala
 import scala.jdk.CollectionConverters.SeqHasAsJava
 
 class GCPStorageStorageInterfaceTest
@@ -525,6 +541,7 @@ class GCPStorageStorageInterfaceTest
     val capturedCopyRequest = copyRequestCaptor.getValue
     capturedCopyRequest.getSource should be(sourceBlobId)
     capturedCopyRequest.getTarget should be(destinationBlobId)
+    verifyNoReads()
 
     verify(client).delete(sourceBlobId)
   }
@@ -632,10 +649,12 @@ class GCPStorageStorageInterfaceTest
     verify(client, never).delete(sourceBlobId)
   }
 
-  "mvFile" should "keep the source and not retry when the rewrite fails its precondition" in {
+  "mvFile" should "keep the source and not retry when the fallback copy fails its precondition" in {
     val sourceBlobId = BlobId.of("oldBucket", "oldPath")
     mockBlobExistence(sourceBlobId)
 
+    // The fast copy and the fallback copy both get 412: the second is a real conflict on the
+    // destination, returned as master returns it.
     val preconditionFailed = new StorageException(412, "Precondition Failed")
     val copyWriter         = mock[CopyWriter]
     when(copyWriter.getResult()).thenThrow(preconditionFailed)
@@ -652,12 +671,12 @@ class GCPStorageStorageInterfaceTest
     val result = retrying.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none)
 
     result.left.value.exception should be(preconditionFailed)
-    verify(client, times(1)).copy(any[Storage.CopyRequest])
-    verify(copyWriter, times(1)).getResult()
+    verify(client, times(2)).copy(any[Storage.CopyRequest])
+    verify(copyWriter, times(2)).getResult()
     verify(client, never).delete(sourceBlobId)
   }
 
-  "mvFile" should "use doesNotExist precondition if the target file does not exist" in {
+  "mvFile" should "copy with doesNotExist and no read when the target file does not exist" in {
     val oldBucket = "oldBucket"
     val oldPath   = "oldPath"
     val newBucket = "newBucket"
@@ -665,9 +684,6 @@ class GCPStorageStorageInterfaceTest
 
     val sourceBlobId = BlobId.of(oldBucket, oldPath)
 
-    mockBlobExistence(sourceBlobId)
-
-    when(client.get(newBucket, newPath)).thenReturn(null) // Target does not exist
     when(client.copy(any[Storage.CopyRequest])).thenReturn(mock[CopyWriter])
     when(client.delete(sourceBlobId)).thenReturn(true)
 
@@ -678,11 +694,12 @@ class GCPStorageStorageInterfaceTest
     verify(client).copy(copyRequestCaptor.capture())
     val capturedCopyRequest = copyRequestCaptor.getValue
     capturedCopyRequest.getTargetOptions should contain(Storage.BlobTargetOption.doesNotExist())
+    verifyNoReads()
 
     verify(client).delete(sourceBlobId)
   }
 
-  "mvFile" should "use generationMatch precondition if the target file exists" in {
+  "mvFile" should "fall back to a generationMatch copy if the target file exists" in {
     val oldBucket = "oldBucket"
     val oldPath   = "oldPath"
     val newBucket = "newBucket"
@@ -696,16 +713,20 @@ class GCPStorageStorageInterfaceTest
     when(destinationBlob.getGeneration).thenReturn(123L)
 
     when(client.get(newBucket, newPath)).thenReturn(destinationBlob) // Target exists
-    when(client.copy(any[Storage.CopyRequest])).thenReturn(mock[CopyWriter])
+    org.mockito.Mockito.when(client.copy(any[Storage.CopyRequest]))
+      .thenThrow(new StorageException(412, "Precondition Failed"))
+      .thenReturn(mock[CopyWriter])
     when(client.delete(sourceBlobId)).thenReturn(true)
 
-    val result = storageInterface.mvFile(oldBucket, oldPath, newBucket, newPath, none)
+    val result = storageInterface.mvFile(oldBucket, oldPath, newBucket, newPath, "42".some)
     result.value should be(())
 
     val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] = ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
-    verify(client).copy(copyRequestCaptor.capture())
-    val capturedCopyRequest = copyRequestCaptor.getValue
-    capturedCopyRequest.getTargetOptions should contain(Storage.BlobTargetOption.generationMatch(123L))
+    verify(client, times(2)).copy(copyRequestCaptor.capture())
+    val List(fast, fallback) = copyRequestCaptor.getAllValues.asScala.toList
+    fast.getTargetOptions should contain(Storage.BlobTargetOption.doesNotExist())
+    fallback.getTargetOptions should contain(Storage.BlobTargetOption.generationMatch(123L))
+    fallback.getSourceOptions shouldBe empty
 
     verify(client).delete(sourceBlobId)
   }
@@ -753,11 +774,15 @@ class GCPStorageStorageInterfaceTest
 
     mockBlobNonExistence1(sourceBlobId)
     mockBlobNonExistence1(destinationBlobId)
+    when(client.copy(any[CopyRequest])).thenThrow(new StorageException(404, "Not Found"))
 
     val result = storageInterface.mvFile(oldBucket, oldPath, newBucket, newPath, none)
 
     result.left.value shouldBe a[FileMoveError]
-    verify(client, never).copy(any[CopyRequest])
+    result.left.value.message() should include("both missing")
+    verify(client, times(1)).copy(any[CopyRequest])
+    verify(client).get(sourceBlobId)
+    verify(client).get(destinationBlobId)
     verify(client, never).delete(sourceBlobId)
   }
 
@@ -772,11 +797,15 @@ class GCPStorageStorageInterfaceTest
 
     mockBlobNonExistence2(sourceBlobId)
     mockBlobNonExistence2(destinationBlobId)
+    when(client.copy(any[CopyRequest])).thenThrow(new StorageException(404, "Not Found"))
 
     val result = storageInterface.mvFile(oldBucket, oldPath, newBucket, newPath, none)
 
     result.left.value shouldBe a[FileMoveError]
-    verify(client, never).copy(any[CopyRequest])
+    result.left.value.message() should include("both missing")
+    verify(client, times(1)).copy(any[CopyRequest])
+    verify(client).get(sourceBlobId)
+    verify(client).get(destinationBlobId)
     verify(client, never).delete(sourceBlobId)
   }
 
@@ -794,12 +823,275 @@ class GCPStorageStorageInterfaceTest
 
     mockBlobNonExistence1(sourceBlobId)
     mockBlobExistence(destinationBlobId)
+    when(client.copy(any[CopyRequest])).thenThrow(new StorageException(404, "Not Found"))
 
     val result = storageInterface.mvFile(oldBucket, oldPath, newBucket, newPath, none)
 
     result.value should be(())
-    verify(client, never).copy(any[CopyRequest])
+    verify(client, times(1)).copy(any[CopyRequest])
     verify(client, never).delete(sourceBlobId)
+  }
+
+  "mvFile" should "send one copy and one delete and no read when the destination is absent" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    val copyWriter   = mock[CopyWriter]
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(copyWriter)
+    when(client.delete(sourceBlobId)).thenReturn(true)
+
+    storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+
+    val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] = ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
+    val order = org.mockito.Mockito.inOrder(client, copyWriter)
+    order.verify(client).copy(copyRequestCaptor.capture())
+    order.verify(copyWriter).getResult()
+    order.verify(client).delete(sourceBlobId)
+    val request = copyRequestCaptor.getValue
+    request.getSource should be(sourceBlobId)
+    request.getSourceOptions.asScala.toList shouldBe List(Storage.BlobSourceOption.generationMatch(42L))
+    request.getTargetOptions.asScala.toList shouldBe List(Storage.BlobTargetOption.doesNotExist())
+    verify(client, times(1)).copy(any[Storage.CopyRequest])
+    verifyNoReads()
+  }
+
+  Seq("no generation" -> none[String], "an eTag that is not a number" -> "placeholder".some).foreach {
+    case (label, maybeEtag) =>
+      "mvFile" should s"copy with only the target precondition when given $label" in {
+        val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+        when(client.copy(any[Storage.CopyRequest])).thenReturn(mock[CopyWriter])
+        when(client.delete(sourceBlobId)).thenReturn(true)
+
+        storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", maybeEtag).value should be(())
+
+        val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] =
+          ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
+        verify(client).copy(copyRequestCaptor.capture())
+        copyRequestCaptor.getValue.getSourceOptions shouldBe empty
+        copyRequestCaptor.getValue.getTargetOptions.asScala.toList shouldBe List(
+          Storage.BlobTargetOption.doesNotExist(),
+        )
+        verifyNoReads()
+      }
+  }
+
+  for {
+    code    <- Seq(404, 412)
+    throwAt <- Seq("copy", "getResult")
+  } "mvFile" should s"fall back to the lookups once when $throwAt reports $code" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    mockBlobExistence(sourceBlobId)
+    when(client.get("newBucket", "newPath")).thenReturn(null) // Target does not exist
+    val failure        = new StorageException(code, "fast path refused")
+    val fallbackWriter = mock[CopyWriter]
+    if (throwAt == "copy") {
+      org.mockito.Mockito.when(client.copy(any[Storage.CopyRequest])).thenThrow(failure).thenReturn(fallbackWriter)
+    } else {
+      val fastWriter = mock[CopyWriter]
+      when(fastWriter.getResult()).thenThrow(failure)
+      when(client.copy(any[Storage.CopyRequest])).thenReturn(fastWriter, fallbackWriter)
+    }
+    when(client.delete(sourceBlobId)).thenReturn(true)
+
+    storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+
+    // One fast copy, then master's lookups and one copy; the fallback never re-enters the fast path.
+    verify(client, times(2)).copy(any[Storage.CopyRequest])
+    verify(client).get(sourceBlobId)
+    verify(client).get("newBucket", "newPath")
+    verify(fallbackWriter).getResult()
+    verify(client).delete(sourceBlobId)
+  }
+
+  Seq(404, 412).foreach { code =>
+    "mvFile" should s"return Left and not fall back when the delete reports $code" in {
+      val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+      val failure      = new StorageException(code, "delete refused")
+      when(client.copy(any[Storage.CopyRequest])).thenReturn(mock[CopyWriter])
+      when(client.delete(sourceBlobId)).thenThrow(failure)
+
+      val result = storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some)
+
+      result.left.value.exception should be(failure)
+      verify(client, times(1)).copy(any[Storage.CopyRequest])
+      verifyNoReads()
+    }
+  }
+
+  "mvFile" should "delete the source with no precondition" in {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    when(client.copy(any[Storage.CopyRequest])).thenReturn(mock[CopyWriter])
+    when(client.delete(sourceBlobId)).thenReturn(true)
+
+    storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+
+    verify(client).delete(sourceBlobId)
+    verify(client, never).delete(eqTo(sourceBlobId), any[Storage.BlobSourceOption])
+  }
+
+  private val GenerationWarning = "mvFile: source generation differs from the recorded one"
+
+  /** Runs `f` and returns the WARN messages the storage interface logged meanwhile. */
+  private def warningsDuring(f: => Any): Seq[String] = {
+    val gcsLogger = LoggerFactory.getLogger(classOf[GCPStorageStorageInterface]).asInstanceOf[LogbackLogger]
+    val appender  = new ListAppender[ILoggingEvent]()
+    appender.start()
+    gcsLogger.addAppender(appender)
+    try { val _ = f }
+    finally { val _ = gcsLogger.detachAppender(appender) }
+    appender.list.asScala.toSeq.filter(_.getLevel == LogbackLevel.WARN).map(_.getFormattedMessage)
+  }
+
+  /** A refused fast copy, then the lookups find the source at `sourceGeneration` and no destination. */
+  private def stubFallbackWithSourceAt(sourceGeneration: Long): BlobId = {
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    val sourceBlob   = mock[Blob]
+    when(sourceBlob.exists()).thenReturn(true)
+    when(sourceBlob.getGeneration).thenReturn(java.lang.Long.valueOf(sourceGeneration))
+    when(client.get(sourceBlobId)).thenReturn(sourceBlob)
+    when(client.get("newBucket", "newPath")).thenReturn(null)
+    org.mockito.Mockito.when(client.copy(any[Storage.CopyRequest]))
+      .thenThrow(new StorageException(412, "Precondition Failed"))
+      .thenReturn(mock[CopyWriter])
+    when(client.delete(sourceBlobId)).thenReturn(true)
+    sourceBlobId
+  }
+
+  "mvFile" should "log one WARN and still move when the fallback finds the source at another generation" in {
+    val sourceBlobId = stubFallbackWithSourceAt(7L)
+
+    val warnings = warningsDuring {
+      storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+    }
+
+    val mismatch = warnings.filter(_.startsWith(GenerationWarning))
+    mismatch should have size 1
+    mismatch.head should (include("oldBucket/oldPath") and include("recorded=42") and include("found=7") and
+      include("newBucket/newPath"))
+    verify(client, times(2)).copy(any[Storage.CopyRequest])
+    verify(client).delete(sourceBlobId)
+  }
+
+  "mvFile" should "log no generation WARN when the fallback finds the source at the recorded generation" in {
+    stubFallbackWithSourceAt(42L)
+
+    val warnings = warningsDuring {
+      storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+    }
+
+    warnings.filter(_.startsWith(GenerationWarning)) shouldBe empty
+  }
+
+  "mvFile" should "log no generation WARN when no generation was recorded" in {
+    stubFallbackWithSourceAt(7L)
+
+    val warnings = warningsDuring {
+      storageInterface.mvFile("oldBucket", "oldPath", "newBucket", "newPath", none).value should be(())
+    }
+
+    warnings.filter(_.startsWith(GenerationWarning)) shouldBe empty
+  }
+
+  private def retrying = new RetryingStorageInterface(
+    storageInterface,
+    CommitRetryConfig(maxAttempts = 3, baseDelayMs = 0L, multiplier = 1.0, maxDelayMs = 0L),
+    GCPTransientErrorClassifier,
+    new CloudSinkMetrics(),
+  )
+
+  "mvFile" should "settle a retried move through the lookups when the lost copy had landed" in {
+    // Attempt 1's rewrite fails with 503 after GCS committed it. The retry's fast copy then finds
+    // the destination present (412) and the lookups overwrite it with the same source.
+    val sourceBlobId = BlobId.of("oldBucket", "oldPath")
+    mockBlobExistence(sourceBlobId)
+    val destinationBlob = mock[Blob]
+    when(destinationBlob.getGeneration).thenReturn(5L)
+    when(client.get("newBucket", "newPath")).thenReturn(destinationBlob)
+    val lostResponse = mock[CopyWriter]
+    when(lostResponse.getResult()).thenThrow(new StorageException(503, "Service Unavailable"))
+    org.mockito.Mockito.when(client.copy(any[Storage.CopyRequest]))
+      .thenReturn(lostResponse)
+      .thenThrow(new StorageException(412, "Precondition Failed"))
+      .thenReturn(mock[CopyWriter])
+    when(client.delete(sourceBlobId)).thenReturn(true)
+
+    retrying.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+
+    val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] = ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
+    verify(client, times(3)).copy(copyRequestCaptor.capture())
+    copyRequestCaptor.getAllValues.asScala.last.getTargetOptions should contain(
+      Storage.BlobTargetOption.generationMatch(5L),
+    )
+    verify(client, times(1)).delete(sourceBlobId)
+  }
+
+  "mvFile" should "return Right when a stale copy races a recovery that already moved the object" in {
+    // A replaced task re-runs a Copy the new owner already completed. Before the fast path, its
+    // copy error failed the task at the copy; now the lookups settle it and the task is fenced at
+    // its next lock write instead. The 404 never reaches the retry wrapper.
+    val sourceBlobId      = BlobId.of("oldBucket", "oldPath")
+    val destinationBlobId = BlobId.of("newBucket", "newPath")
+    mockBlobNonExistence2(sourceBlobId)
+    mockBlobExistence(destinationBlobId)
+    when(client.copy(any[Storage.CopyRequest])).thenThrow(new StorageException(404, "Not Found"))
+
+    retrying.mvFile("oldBucket", "oldPath", "newBucket", "newPath", "42".some).value should be(())
+
+    verify(client, times(1)).copy(any[Storage.CopyRequest])
+    verify(client, never).delete(sourceBlobId)
+  }
+
+  "mvFile" should "return FileMoveError, not throw, when the request cannot be built" in {
+    val result = storageInterface.mvFile("oldBucket", "oldPath", "newBucket", null, "42".some)
+
+    result.left.value shouldBe a[FileMoveError]
+    verify(client, never).copy(any[Storage.CopyRequest])
+    verify(client, never).delete(any[BlobId])
+  }
+
+  "mvFile" should "stop the chain when the source disappears between the lookup and the fallback copy" in {
+    // A replaced task's fast copy is refused because the new owner's copy of the same object has
+    // just landed (412). Its lookup still finds the source; the owner then deletes it, so the
+    // fallback copy gets 404. The move fails once, without looping; the chain stops at that Copy,
+    // runs no later Copy and writes no lock, so the stale task changes nothing more.
+    implicit val taskId: ConnectorTaskId = connectorTaskId
+    val sourceBlobId = BlobId.of(bucket, "temp-1")
+    mockBlobExistence(sourceBlobId)
+    val destinationBlob = mock[Blob]
+    when(destinationBlob.getGeneration).thenReturn(9L)
+    when(client.get(bucket, "final-1")).thenReturn(destinationBlob)
+    val sourceGone = new StorageException(404, "Not Found")
+    org.mockito.Mockito.when(client.copy(any[Storage.CopyRequest]))
+      .thenThrow(new StorageException(412, "Precondition Failed"))
+      .thenThrow(sourceGone)
+    var lockWrites = 0
+    val fnIndexUpdate: (TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]] =
+      (_, offset, _) => { lockWrites += 1; Right(offset) }
+
+    val result = new PendingOperationsProcessors(retrying).processPendingOperations(
+      Topic("topic").withPartition(0),
+      Some(Offset(9)),
+      PendingState(
+        Offset(20),
+        NonEmptyList.of[FileOperation](
+          CopyOperation(bucket, "temp-1", "final-1", "42"),
+          CopyOperation(bucket, "temp-2", "final-2", "43"),
+        ),
+      ),
+      fnIndexUpdate,
+    )
+
+    result.left.value shouldBe a[FatalCloudSinkError]
+    result.left.value.exception() shouldBe Some(sourceGone)
+    val copyRequestCaptor: ArgumentCaptor[Storage.CopyRequest] = ArgumentCaptor.forClass(classOf[Storage.CopyRequest])
+    verify(client, times(2)).copy(copyRequestCaptor.capture())
+    copyRequestCaptor.getAllValues.asScala.map(_.getSource.getName).toList shouldBe List("temp-1", "temp-1")
+    verify(client, never).delete(any[BlobId])
+    lockWrites shouldBe 0
+  }
+
+  private def verifyNoReads(): Unit = {
+    verify(client, never).get(any[BlobId])
+    verify(client, never).get(any[String], any[String])
+    ()
   }
 
   private def createTestFile = {

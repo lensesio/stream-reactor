@@ -15,6 +15,10 @@
  */
 package io.lenses.streamreactor.connect.gcp.storage.storage
 
+import ch.qos.logback.classic.{ Level => LogbackLevel }
+import ch.qos.logback.classic.{ Logger => LogbackLogger }
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import cats.data.NonEmptyList
 import com.google.cloud.storage.Storage
 import com.google.cloud.storage.Storage.BlobListOption
@@ -25,10 +29,12 @@ import io.lenses.streamreactor.connect.cloud.common.model.Topic
 import io.lenses.streamreactor.connect.cloud.common.model.TopicPartition
 import io.lenses.streamreactor.connect.cloud.common.model.UploadableFile
 import io.lenses.streamreactor.connect.cloud.common.model.UploadableString
+import io.lenses.streamreactor.connect.cloud.common.sink.FatalCloudSinkError
 import io.lenses.streamreactor.connect.cloud.common.sink.SinkError
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.CopyOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.DeleteOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.FileOperation
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.IndexFile
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.NoOverwriteExistingObject
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.ObjectWithETag
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingOperationsProcessors
@@ -52,6 +58,7 @@ import org.scalatest.EitherValues
 import org.scalatest.Status
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -71,7 +78,12 @@ import scala.util.Try
  * A granular commit's chain (upload to a temp path, copy to the final path; the move removes the
  * temp, and a legacy chain's Delete is checked separately) also runs through
  * `PendingOperationsProcessors`, carrying the upload's generation into the copy as `Writer.commit`
- * does.
+ * does. A batch moved by two owners checks the take-over: the new owner replays the recorded batch
+ * and the old owner's lock write is refused.
+ *
+ * `mvFile` is checked against real preconditions, which the GCS emulator ignores: a normal move, a
+ * replay onto an existing destination, a stale source generation (refused fast copy, WARN, the
+ * current source moved) and both objects missing.
  *
  * The client is built by `GCPStorageClientCreator` with the connector's own auth modes:
  *  - `gcs.credentials.file`: `FileAuthMode`, a service-account key file;
@@ -374,6 +386,187 @@ class ConditionalDeleteRealCloudIT
       )
     } finally { val _ = Try(Files.deleteIfExists(local)) }
   }
+  test("GCS: a takeover mid-batch replays through the move and fences the old task") {
+    val b         = bucket
+    val prefix    = key("takeover")
+    val temp1     = s"$prefix/.temp-upload/${UUID.randomUUID()}/1.json"
+    val temp2     = s"$prefix/.temp-upload/${UUID.randomUUID()}/2.json"
+    val final1    = s"$prefix/final/1.json"
+    val final2    = s"$prefix/final/2.json"
+    val lockPath  = s"$prefix/.locks/0.lock"
+    val content1  = s"batch file 1 ${UUID.randomUUID()}"
+    val content2  = s"batch file 2 ${UUID.randomUUID()}"
+    val tp        = Topic("conditional-delete-it").withPartition(0)
+    val committed = Offset(9)
+    val pending   = Offset(20)
+    val local1    = Files.createTempFile("takeover-it", ".json")
+    val local2    = Files.createTempFile("takeover-it", ".json")
+    implicit val taskId: ConnectorTaskId = ConnectorTaskId("conditional-delete-it", 1, 0)
+
+    /**
+     * Writes the lock the way a commit chain does: conditional on the token this owner last saw,
+     * stamped with its owner and epoch. A refused write is kept in `refused` and fails the chain.
+     */
+    final class Owner(name: String, epoch: Long, var token: String) {
+      var refused: Option[UploadError] = None
+      val fnIndexUpdate: (TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]] =
+        (topicPartition, offset, state) =>
+          si.writeBlobToFile(b, lockPath, ObjectWithETag(IndexFile(name, offset, state, Some(epoch)), token)) match {
+            case Right(written) =>
+              token = written.eTag
+              Right(offset)
+            case Left(error) =>
+              refused = Some(error)
+              Left(FatalCloudSinkError(error.message(), error.toExceptionOption, topicPartition))
+          }
+    }
+
+    def lock: (IndexFile, String) = {
+      val (json, generation) = si.getBlobAsStringAndEtag(b, lockPath).value
+      io.circe.parser.decode[IndexFile](json).value -> generation
+    }
+
+    try {
+      Files.write(local1, content1.getBytes(StandardCharsets.UTF_8))
+      Files.write(local2, content2.getBytes(StandardCharsets.UTF_8))
+      val generation1 = si.uploadFile(UploadableFile(local1.toFile), b, temp1).value
+      val generation2 = si.uploadFile(UploadableFile(local2.toFile), b, temp2).value
+      val copy1       = CopyOperation(b, temp1, final1, generation1)
+      val copy2       = CopyOperation(b, temp2, final2, generation2)
+      val batch       = PendingState(pending, NonEmptyList.of[FileOperation](copy1, copy2))
+
+      // 1. Owner A records the batch, as the batch commit's CAS does before any copy runs.
+      val ownerA =
+        new Owner("A",
+                  1L,
+                  si.writeBlobToFile(b,
+                                     lockPath,
+                                     NoOverwriteExistingObject(IndexFile("A", Some(committed), Some(batch), Some(1L))),
+                  ).value.eTag,
+        )
+
+      // 2. A moves the first file, then stops before its next lock write.
+      si.mvFile(b, temp1, b, final1, Some(generation1)).value shouldBe (())
+
+      // 3. Owner B takes the partition over: the ownership bump is conditional on the version it
+      //    read, then B replays the recorded batch under its own token.
+      val (seen, seenGeneration) = lock
+      val ownerB = new Owner(
+        "B",
+        2L,
+        si.writeBlobToFile(b,
+                           lockPath,
+                           ObjectWithETag(seen.copy(owner = "B", epoch = Some(2L)), seenGeneration),
+        ).value.eTag,
+      )
+      val replay = new PendingOperationsProcessors(si).processPendingOperations(
+        tp,
+        seen.committedOffset,
+        seen.pendingState.getOrElse(fail("the batch was not recorded")),
+        ownerB.fnIndexUpdate,
+      )
+      replay shouldBe Right(Some(pending))
+      val (afterB, generationAfterB) = lock
+
+      // 4. A resumes the rest of its in-memory chain with its old token.
+      val resumed = new PendingOperationsProcessors(si).processPendingOperations(
+        tp,
+        Some(committed),
+        PendingState(pending, NonEmptyList.of[FileOperation](copy2)),
+        ownerA.fnIndexUpdate,
+      )
+
+      // A is fenced at its lock write and changes nothing.
+      resumed.isLeft shouldBe true
+      ownerA.refused.flatMap(_.toExceptionOption) match {
+        case Some(se: com.google.cloud.storage.StorageException) => se.getCode shouldBe 412
+        case other => fail(s"A's lock write was not refused on its precondition: $other")
+      }
+      lock shouldBe (afterB -> generationAfterB)
+      afterB shouldBe IndexFile("B", Some(pending), None, Some(2L))
+      ownerB.refused shouldBe None
+
+      // Every record is written once: one object per file, with the bytes that were uploaded.
+      si.getBlobAsString(b, final1).value shouldBe content1
+      si.getBlobAsString(b, final2).value shouldBe content2
+      storage.list(b, BlobListOption.prefix(s"$prefix/final/")).iterateAll().asScala.map(_.getName).toSet shouldBe
+        Set(final1, final2)
+      exists(b, temp1) shouldBe false
+      exists(b, temp2) shouldBe false
+    } finally {
+      val _ = Try(Files.deleteIfExists(local1))
+      val _ = Try(Files.deleteIfExists(local2))
+    }
+  }
+
+  private val GenerationWarning = "mvFile: source generation differs from the recorded one"
+
+  /** Runs `f` and returns the WARN messages the GCS storage interface logged meanwhile. */
+  private def warningsDuring(f: => Any): Seq[String] = {
+    val gcsLogger = LoggerFactory.getLogger(classOf[GCPStorageStorageInterface]).asInstanceOf[LogbackLogger]
+    val appender  = new ListAppender[ILoggingEvent]()
+    appender.start()
+    gcsLogger.addAppender(appender)
+    try { val _ = f }
+    finally { val _ = gcsLogger.detachAppender(appender) }
+    appender.list.asScala.toSeq.filter(_.getLevel == LogbackLevel.WARN).map(_.getFormattedMessage)
+  }
+
+  test("GCS: mvFile with the upload's generation moves the object") {
+    val b           = bucket
+    val source      = key("move/normal/.temp-upload/source.json")
+    val destination = key("move/normal/final/destination.json")
+    val generation  = put(b, source, "normal move")
+
+    val warnings = warningsDuring(si.mvFile(b, source, b, destination, Some(generation)).value shouldBe (()))
+
+    si.getBlobAsString(b, destination).value shouldBe "normal move"
+    exists(b, source) shouldBe false
+    warnings.filter(_.startsWith(GenerationWarning)) shouldBe empty
+  }
+
+  test("GCS: mvFile settles a replay where the destination already exists") {
+    val b           = bucket
+    val source      = key("move/replay/.temp-upload/source.json")
+    val destination = key("move/replay/final/destination.json")
+    val generation  = put(b, source, "replayed move")
+    // An earlier attempt's copy landed, but its delete did not run.
+    val _ = put(b, destination, "replayed move")
+
+    si.mvFile(b, source, b, destination, Some(generation)).value shouldBe (())
+
+    si.getBlobAsString(b, destination).value shouldBe "replayed move"
+    exists(b, source) shouldBe false
+  }
+
+  test("GCS: mvFile with a stale source generation copies the current source and returns Right") {
+    val b           = bucket
+    val source      = key("move/stale/.temp-upload/source.json")
+    val destination = key("move/stale/final/destination.json")
+    val stale       = staleToken(b, source)
+
+    // GCS refuses the fast copy on the source generation; only the lookups log this WARN, so the
+    // test fails if the source precondition is ever dropped from the fast copy.
+    val warnings = warningsDuring(si.mvFile(b, source, b, destination, Some(stale)).value shouldBe (()))
+
+    si.getBlobAsString(b, destination).value shouldBe "v2"
+    exists(b, source) shouldBe false
+    val mismatch = warnings.filter(_.startsWith(GenerationWarning))
+    mismatch should have size 1
+    mismatch.head should include(s"recorded=$stale")
+  }
+
+  test("GCS: mvFile returns FileMoveError when source and destination are both missing") {
+    val b           = bucket
+    val source      = key("move/missing/.temp-upload/source.json")
+    val destination = key("move/missing/final/destination.json")
+
+    val error = si.mvFile(b, source, b, destination, Some("1")).left.value
+
+    error.message() should include("both missing")
+    exists(b, destination) shouldBe false
+  }
+
 }
 
 object ConditionalDeleteRealCloudIT {

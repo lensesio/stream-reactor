@@ -419,6 +419,24 @@ class GCPStorageStorageInterface(
    */
   override def system(): String = "GCP Storage"
 
+  /**
+   * Moves an object with a copy and a delete.
+   *
+   * The copy is sent first, with preconditions that hold only on the normal path: the source is at
+   * the recorded generation (when `maybeEtag` holds one; anything that is not a number means no
+   * source check, as before) and the destination does not exist. Then the source is deleted. That
+   * is two requests and no metadata read.
+   *
+   * GCS does not say which precondition a 412 failed, so a 404 or 412 from the copy runs
+   * [[moveWithLookups]], the lookup-based move that settles replays: source gone with the
+   * destination present is success, both missing is an error, an existing destination is
+   * overwritten at its current generation.
+   *
+   * The delete is a separate step and never falls back: once the copy has landed, a failed delete
+   * is returned as an error. It is unconditional, as it always was. A delete conditional on the
+   * source generation would fail if something replaced the source after the copy, and the
+   * recovery replay would then copy the replacement over the final object.
+   */
   override def mvFile(
     oldBucket: String,
     oldPath:   String,
@@ -426,7 +444,54 @@ class GCPStorageStorageInterface(
     newPath:   String,
     maybeEtag: Option[String],
   ): Either[FileMoveError, Unit] = {
+    val expectedGen = maybeEtag.flatMap(_.toLongOption)
 
+    // A rewrite can need several calls, and copy() returns after the first: block until the
+    // destination is committed before deleting the source. The request is built inside the Try so
+    // that an invalid path is returned as a FileMoveError, not thrown.
+    Try {
+      val sourceBlobId = BlobId.of(oldBucket, oldPath)
+      val source       = Storage.CopyRequest.newBuilder().setSource(sourceBlobId)
+      val request = expectedGen
+        .fold(source)(generation => source.setSourceOptions(BlobSourceOption.generationMatch(generation)))
+        .setTarget(BlobId.of(newBucket, newPath), BlobTargetOption.doesNotExist())
+        .build()
+      storage.copy(request).getResult()
+      sourceBlobId
+    } match {
+      case Failure(se: StorageException) if se.getCode == 404 || se.getCode == 412 =>
+        logger.debug(
+          s"[{}] mvFile: copy {}/{} -> {}/{} refused with {}; resolving with lookups",
+          connectorTaskId.show,
+          oldBucket,
+          oldPath,
+          newBucket,
+          newPath,
+          se.getCode,
+        )
+        moveWithLookups(oldBucket, oldPath, newBucket, newPath, expectedGen)
+      case Failure(ex) =>
+        FileMoveError(ex, oldPath, newPath).asLeft
+      case Success(sourceBlobId) =>
+        Try(storage.delete(sourceBlobId)).toEither.leftMap(FileMoveError(_, oldPath, newPath)).void
+    }
+  }
+
+  /**
+   * Reads the source and the destination, then copies and deletes. Handles the replays: a source
+   * that is gone with the destination present is success; both missing is an error.
+   *
+   * When the source is found at a generation other than `expectedGen`, something outside the
+   * commit chain rewrote it (the sink never writes a temp name twice). That is logged at WARN and
+   * the current source is moved, as before.
+   */
+  private def moveWithLookups(
+    oldBucket:   String,
+    oldPath:     String,
+    newBucket:   String,
+    newPath:     String,
+    expectedGen: Option[Long],
+  ): Either[FileMoveError, Unit] = {
     val sourceBlobId = BlobId.of(oldBucket, oldPath)
     val sourceBlob   = Try(storage.get(sourceBlobId)).map(Option(_)).map(_.filter(_.exists()))
     sourceBlob match {
@@ -470,7 +535,8 @@ class GCPStorageStorageInterface(
       case Failure(ex) =>
         logger.error("Object ({}/{}) could not be retrieved", ex)
         FileMoveError(ex, oldPath, newPath).asLeft
-      case Success(Some(_: Blob)) =>
+      case Success(Some(blob: Blob)) =>
+        warnOnGenerationMismatch(oldBucket, oldPath, newBucket, newPath, expectedGen, blob)
         Try {
           val destinationBlobId = BlobId.of(newBucket, newPath)
           val destinationBlob   = Option(storage.get(newBucket, newPath))
@@ -492,6 +558,23 @@ class GCPStorageStorageInterface(
         }.toEither.leftMap(FileMoveError(_, oldPath, newPath)).void
     }
   }
+
+  private def warnOnGenerationMismatch(
+    oldBucket:   String,
+    oldPath:     String,
+    newBucket:   String,
+    newPath:     String,
+    expectedGen: Option[Long],
+    source:      Blob,
+  ): Unit =
+    for {
+      recorded <- expectedGen
+      found    <- Option(source.getGeneration).map(_.longValue())
+      if found != recorded
+    } logger.warn(
+      "mvFile: source generation differs from the recorded one; copying the current source " +
+        s"(source=$oldBucket/$oldPath recorded=$recorded found=$found destination=$newBucket/$newPath)",
+    )
 
   /**
    * Decides the precondition for moving a blob based on the existence of the destination blob.

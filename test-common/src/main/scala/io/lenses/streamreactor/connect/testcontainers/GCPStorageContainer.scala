@@ -51,6 +51,12 @@ class GCPStorageContainer(
 
 }
 
+/**
+ * fake-gcs-server (probed at 1.54.0 and 1.56.1) ignores `ifSourceGenerationMatch` and
+ * `ifGenerationMatch` on a rewrite (copy) and `ifGenerationMatch` on a delete: it answers 200 where
+ * GCS answers 412. It does honour `ifGenerationMatch=0` on an upload. Tests of copy or delete
+ * preconditions use mocks or `ConditionalDeleteRealCloudIT` against real GCS.
+ */
 object GCPStorageContainer {
   private val dockerImage         = DockerImageName.parse("fsouza/fake-gcs-server")
   private val defaultTag          = "1.54.0"
