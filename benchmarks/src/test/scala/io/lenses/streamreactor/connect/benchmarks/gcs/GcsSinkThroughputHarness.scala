@@ -23,10 +23,12 @@ import org.apache.kafka.connect.sink.SinkRecord
 import org.apache.kafka.connect.sink.SinkTaskContext
 import org.mockito.Mockito
 
+import java.lang.management.ManagementFactory
 import java.util
 import java.util.Collections
 import scala.concurrent.duration.Duration
 import scala.concurrent.duration.FiniteDuration
+import javax.management.ObjectName
 import scala.jdk.CollectionConverters._
 
 /**
@@ -106,6 +108,8 @@ class GcsSinkThroughputHarness {
     val heapAfter    = HeapSampler.usedHeapBytes()
 
     task.close(Seq(new TopicPartition(topic, 0)).asJava)
+    // The metrics MBean is unregistered by `stop()`, so read the commit timer first.
+    val commitTimerMeanMillis = readCommitTimerMeanMillis()
     task.stop()
 
     BenchResult(
@@ -116,6 +120,24 @@ class GcsSinkThroughputHarness {
       networkOps         = storage.totalChargedOps,
       flushes            = storage.totalUploads,
       heapUsedDeltaBytes = math.max(0L, heapAfter - heapBefore),
+      commitTimerMeanMillis = commitTimerMeanMillis,
     )
+  }
+
+  private def readCommitTimerMeanMillis(): Option[Double] = {
+    val mbs = ManagementFactory.getPlatformMBeanServer
+    val matches =
+      mbs.queryNames(new ObjectName("io.lenses.streamreactor.connect.cloud.sink:type=metrics,name=bench-gcs,task=*"), null)
+        .asScala.toSeq
+    matches match {
+      case Seq(name) =>
+        val count = mbs.getAttribute(name, "CommitTimerCount").asInstanceOf[Long]
+        val sum   = mbs.getAttribute(name, "CommitTimerSumMillis").asInstanceOf[Long]
+        if (count > 0) Some(sum.toDouble / count) else None
+      case other =>
+        throw new IllegalStateException(
+          s"Expected exactly one commit metrics MBean for bench-gcs, found ${other.size}: ${other.mkString(", ")}",
+        )
+    }
   }
 }

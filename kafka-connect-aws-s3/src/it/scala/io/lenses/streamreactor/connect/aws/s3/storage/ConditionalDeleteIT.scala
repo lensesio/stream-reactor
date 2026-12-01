@@ -61,8 +61,9 @@ import scala.util.Try
  * Conditional deletes through the real `AwsS3StorageInterface`: a match deletes, another version
  * is refused (412 / `PreconditionFailed`), a missing key is `NoSuchKey`. Both the single-object
  * path (batch delete off) and `DeleteObjects` (on). A granular commit's chain (upload to a temp
- * key, copy to the final key, delete the temp) also runs through `PendingOperationsProcessors`,
- * carrying the upload's ETag into the copy and the delete as `Writer.commit` does.
+ * key, copy to the final key; the move removes the temp, and a legacy chain's Delete is checked
+ * separately) also runs through `PendingOperationsProcessors`, carrying the upload's ETag into
+ * the copy as `Writer.commit` does.
  *
  * Target, from ScalaTest config-map arguments passed after `--` on the sbt command line, each
  * falling back to an env var (see [[ConditionalDeleteIT.Usage]]):
@@ -193,10 +194,68 @@ class ConditionalDeleteIT extends AnyFunSuite with Matchers with EitherValues wi
     stale
   }
 
-  // The commit chain's delete is a single-object deleteFile in either batch-delete mode, so one
-  // mode covers it.
-  test("DeleteObject: the commit chain uploads to a temp key, copies it to the final key and deletes the temp") {
+  test("S3: the commit chain uploads to a temp key and copies it to the final key; the move removes the temp") {
     val prefix   = key("DeleteObject/commit-chain")
+    val temp     = s"$prefix/.temp-upload/${UUID.randomUUID()}"
+    val finalKey = s"$prefix/final/records.json"
+    val content  = s"commit chain ${UUID.randomUUID()}"
+    val local    = Files.createTempFile("commit-chain-it", ".json")
+    var uploaded = Option.empty[String]
+    implicit val taskId: ConnectorTaskId = ConnectorTaskId("conditional-delete-it", 1, 0)
+    // The real interface; only records the token its upload returns.
+    val si = new AwsS3StorageInterface(taskId, client, batchDelete = false, None) {
+      override def uploadFile(source: UploadableFile, b: String, path: String): Either[UploadError, String] = {
+        val result = super.uploadFile(source, b, path)
+        uploaded = result.toOption
+        result
+      }
+    }
+    val tp              = Topic("conditional-delete-it").withPartition(0)
+    val committed       = Offset(41)
+    val pending         = Offset(42)
+    val updates         = ListBuffer.empty[(Option[Offset], Option[PendingState])]
+    var tempAfterUpload = Option.empty[Boolean]
+    val fnIndexUpdate: (TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]] =
+      (_, offset, state) => {
+        if (updates.isEmpty) tempAfterUpload = Some(exists(bucket, temp))
+        updates += offset -> state
+        Right(offset)
+      }
+    try {
+      Files.write(local, content.getBytes(StandardCharsets.UTF_8))
+      val ops = NonEmptyList.of[FileOperation](
+        UploadOperation(bucket, local.toFile, temp),
+        CopyOperation(bucket, temp, finalKey, "placeholder"),
+      )
+
+      val result = new PendingOperationsProcessors(si).processPendingOperations(
+        tp,
+        Some(committed),
+        PendingState(pending, ops),
+        fnIndexUpdate,
+        escalateOnCancel = true,
+        stagingFile      = Some(local.toFile),
+      )
+
+      val token = uploaded.getOrElse(fail("the upload returned no token"))
+      info(s"S3 (DeleteObject) upload ETag carried into the copy: $token")
+      result shouldBe Right(Some(pending))
+      tempAfterUpload shouldBe Some(true)
+      si.getBlobAsString(bucket, finalKey).value shouldBe content
+      exists(bucket, temp) shouldBe false
+      updates.toList shouldBe List(
+        Some(committed) -> Some(
+          PendingState(pending, NonEmptyList.of[FileOperation](CopyOperation(bucket, temp, finalKey, token))),
+        ),
+        Some(pending) -> None,
+      )
+    } finally { val _ = Try(Files.deleteIfExists(local)) }
+  }
+
+  // A legacy chain's delete is a single-object deleteFile in either batch-delete mode, so one
+  // mode covers it.
+  test("S3: a legacy [Upload, Copy, Delete] chain still resolves") {
+    val prefix   = key("DeleteObject/legacy-commit-chain")
     val temp     = s"$prefix/.temp-upload/${UUID.randomUUID()}"
     val finalKey = s"$prefix/final/records.json"
     val content  = s"commit chain ${UUID.randomUUID()}"

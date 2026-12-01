@@ -2267,7 +2267,7 @@ abstract class CoreSinkTaskTestCases[
   /**
    * Crash-after-Copy idempotence at the SinkTask level.
    *
-   * Pins the recovery contract for the [Upload → Copy → Delete] pipeline when the crash window
+   * Pins the recovery contract for the legacy [Upload → Copy → Delete] pipeline when the crash window
    * falls AFTER Copy (i.e. the source temp-blob is already absent, the destination is present)
    * but BEFORE the granular lock is cleared.  On restart the task must:
    *   1. Load the granular lock and see PendingState=[Copy, Delete].

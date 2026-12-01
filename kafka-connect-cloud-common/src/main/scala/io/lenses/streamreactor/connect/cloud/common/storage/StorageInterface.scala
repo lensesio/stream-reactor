@@ -134,7 +134,7 @@ trait StorageInterface[SM <: FileMetadata] extends ResultProcessors {
   def deleteFiles(bucket: String, files: Seq[String]): Either[FileDeleteError, Unit]
 
   /**
-   * Deletes the commit chain's temp upload. A missing object is success. GCS and ADLS delete only
+   * Deletes a legacy commit chain's temp upload. A missing object is success. GCS and ADLS delete only
    * while `file` is at the version `eTag` names (another version is a `Left` carrying a
    * [[DeletePreconditionFailedException]]); S3 deletes by path, since the temp path is unique per
    * commit attempt and some S3-compatible stores reject `If-Match` on a delete. Lock files must

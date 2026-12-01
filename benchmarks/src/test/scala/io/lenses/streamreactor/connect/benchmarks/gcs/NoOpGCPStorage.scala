@@ -52,9 +52,10 @@ class NoOpGCPStorage(simulatedLatencyMillis: Long = 0L) extends StorageInterface
 
   // Every storage call that charges simulated latency is a distinct network round-trip a real
   // backend would pay for. `uploadCount` only tracks `uploadFile` (i.e. the flush count), which
-  // undercounts the exactly-once commit chain's ~7 latency-charged calls per flush (upload +
-  // temp-file move + temp-file delete + index/lock bookkeeping writes). `chargedOps` counts them
-  // all, so the honest records-per-round-trip amortisation is visible.
+  // undercounts the exactly-once commit chain's latency-charged calls: 4 per exactly-once flush
+  // (6 before the temp Delete was dropped), namely upload + temp-file move + index/lock bookkeeping
+  // writes. `chargedOps` counts them all, so the honest records-per-round-trip amortisation is
+  // visible.
   private val chargedOps = new AtomicLong(0L)
 
   /** Flush count: number of `uploadFile` calls (one per uploaded data file). */
@@ -62,7 +63,8 @@ class NoOpGCPStorage(simulatedLatencyMillis: Long = 0L) extends StorageInterface
 
   /**
    * Number of latency-charged storage calls actually made across all override methods that invoke
-   * [[simulateLatency]] (uploadFile, writeBlobToFile, writeStringToFile, deleteFile, mvFile).
+   * [[simulateLatency]] (uploadFile, writeBlobToFile, writeStringToFile, deleteFile,
+   * deleteFilesIfMatch, mvFile).
    */
   def totalChargedOps: Long = chargedOps.get()
 

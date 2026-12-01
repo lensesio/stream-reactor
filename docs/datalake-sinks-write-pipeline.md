@@ -16,7 +16,7 @@ For a map of which tests exercise each stage of this pipeline (default path and 
 
 | Property | Default | Effect |
 |----------|---------|--------|
-| `connect.<prefix>.exactly.once.enable` | `true` | Enables indexing. When `true`, every commit uses a three-phase `Upload → Copy → Delete` chain with eTag-conditional lock file updates and `shouldSkip` deduplication. When `false`, `NoIndexManager` is wired in and a single direct upload is used; at-least-once semantics only. |
+| `connect.<prefix>.exactly.once.enable` | `true` | Enables indexing. When `true`, every commit uses a two-step `Upload → Copy` chain with eTag-conditional lock file updates and `shouldSkip` deduplication. When `false`, `NoIndexManager` is wired in and a single direct upload is used; at-least-once semantics only. |
 | `connect.<prefix>.exactly.once.commit.mode` | `granular` | Selects how PARTITIONBY writers commit when indexing is on. `granular` (default) commits each writer against its own per-key lock and requires deterministic PARTITIONBY keys. `batch` commits all writers on a Kafka partition together through one master-lock CAS and deduplicates against a topic-partition-level floor, so it is routing-independent (safe for wall-clock SMTs). Writes one file per open writer per flush. Switching modes requires the connector to be stopped first. See [datalake-exactly-once-partitionby.md](datalake-exactly-once-partitionby.md#partition-batch-commit-mode-commitmodebatch). |
 | KCQL `PROPERTIES` commit thresholds: `flush.count`, `flush.size`, `flush.interval` (set via `connect.<prefix>.kcql`) | per-KCQL statement | Control when a writer's buffered records are flushed to cloud storage (record count, file size in bytes, and time interval in seconds). |
 | `connect.<prefix>.local.tmp.directory` | a fresh `Files.createTempDirectory("<task id>.<uuid>")` under the JVM temp dir | Where local staging files are written before upload. The file is the only durable copy of buffered records between `write()` and a successful cloud upload. |
@@ -112,7 +112,7 @@ stateDiagram-v2
     Writing --> Writing : write()\nappend record to FormatWriter
     Writing --> Uploading : commit() / toUploading\nclose FormatWriter, reset counters\n(committedOffset NOT advanced)
 
-    Uploading --> NoWriter : commit() success / toNoWriter(Some(pendingOffset))\nUpload→Copy→Delete chain done\ncommittedOffset := pendingOffset\ndelete staging file
+    Uploading --> NoWriter : commit() success / toNoWriter(Some(pendingOffset))\nUpload→Copy chain done\ncommittedOffset := pendingOffset\ndelete staging file
     Uploading --> Uploading : commit() transient Upload error\n(UploadFailedError → NonFatalCloudSinkError)\nstaging file preserved → recommitPending retries
     Uploading --> Uploading : commit() live-cancel (escalateOnCancel=true)\nNonExistingFileError → FatalCloudSinkError\nWriter STAYS in Uploading; cleanUp(tp)\n→ Writer.close() → task restart
     Uploading --> NoWriter : dead-worker recovery (escalateOnCancel=false)\nNonExistingFileError → graceful clear\nfnIndexUpdate clears PendingState\ntoNoWriter(oldCommittedOffset)
@@ -176,13 +176,11 @@ The shape of the commit depends on whether indexing is enabled.
 ```mermaid
 flowchart TD
     subgraph indexOn ["Indexing ON (exactly.once.enable=true, default)"]
-        A1["Writer.commit\n(Writing -> Uploading)"] --> B1["Build 3-step chain\nUpload, Copy, Delete"]
+        A1["Writer.commit\n(Writing -> Uploading)"] --> B1["Build 2-step chain\nUpload, Copy"]
         B1 --> C1["Phase 1: Upload staging file\nto .temp-upload/topic/partition/uuid/..."]
-        C1 --> D1["Write lock file with PendingState=[Copy uuid, Delete uuid]\n(eTag-conditional)"]
-        D1 --> E1["Phase 2: Copy temp object\nto final output path"]
-        E1 --> F1["Write lock file with PendingState=[Delete uuid]\n(eTag-conditional)"]
-        F1 --> G1["Phase 3: Delete temp object\nat .temp-upload/.../uuid/..."]
-        G1 --> H1["Write lock file with committedOffset=pendingOffset\nno PendingState (eTag-conditional)"]
+        C1 --> D1["Write lock file with PendingState=[Copy uuid]\n(eTag-conditional)"]
+        D1 --> E1["Phase 2: Copy temp object\nto final output path\n(mvFile also removes the temp object)"]
+        E1 --> H1["Write lock file with committedOffset=pendingOffset\nno PendingState (eTag-conditional)"]
         H1 --> I1["toNoWriter(Some(pendingOffset))\ncommittedOffset advances"]
     end
 
@@ -203,7 +201,9 @@ flowchart TD
 
 **Batch mode:** every non-idle writer on the Kafka partition is staged (its bytes uploaded to a connector-scoped temp path), then a *single* master-lock CAS records one `PendingState` of `Copy` operations — the only commit point. The chain is `[Copy x N]` only (no `Upload`, so per-file eTags survive; no `Delete`, so no mid-chain Fatal). There is no separate post-commit temp delete step: every `Copy` runs via `mvFile`, which moves the object on all three backends, so a successful chain leaves no temp behind; a temp orphaned by a *failed* attempt is reaped by the `.temp-upload` orphan sweep at `open()` and, when `gc.sweep.enabled` is set (the default), every `gc.sweep.interval.seconds`. A retry after a partial staging failure uses a new `batchUuid` and **re-stages** every writer, including those already `Staged` by the failed attempt: the local file is uploaded again under the new id, to the same frozen final path, because nothing referenced the old temp and the sweep may already have deleted it. The whole `commitBatch` runs under a per-partition lock that the sweep also takes for each delete chunk, so the sweep never deletes a temp of a batch that is in flight. See [Batch temps, retries and the orphan sweep (LC-349)](datalake-exactly-once-partitionby.md#batch-temps-retries-and-the-orphan-sweep-lc-349). Deduplication uses a topic-partition-level, master-lock-only floor rather than per-key locks, so it does not require deterministic PARTITIONBY keys.
 
-**Indexing on:** The staging file is never written directly to the final output path. The intermediate `.temp-upload/<uuid>` object acts as a staging area in cloud storage. If the task crashes after Phase 1 completes, the `PendingState` in the lock file lets the next task owner replay Phase 2 and 3 (Copy and Delete) on restart. The eTag on each lock file write acts as a zombie-task fencing token.
+**Indexing on:** The staging file is never written directly to the final output path. The intermediate `.temp-upload/<uuid>` object acts as a staging area in cloud storage. If the task crashes after Phase 1 completes, the `PendingState` in the lock file lets the next task owner replay Phase 2 (the Copy) on restart. The eTag on each lock file write acts as a zombie-task fencing token. A commit makes two lock writes: one after the Upload and one after the Copy.
+
+**Legacy locks:** locks written by older versions may hold `[Copy, Delete]` or `[Delete]`. Recovery still runs the Delete, and a 404 counts as success. A temp object left by a crash during the Upload, or after it and before the first lock write, is not swept in granular mode. An operator bucket lifecycle rule removes it.
 
 **Indexing off:** A single upload writes directly to the final path. There is no `.temp-upload` indirection, no `PendingState`, no lock file, and no `shouldSkip` deduplication. This is an at-least-once configuration: if the task crashes or rebalances during a partial multipart upload, the partial output may be incomplete or missing, and the records will be re-delivered and re-written from scratch. Use indexing-off only when duplicates are acceptable.
 
@@ -227,7 +227,7 @@ sequenceDiagram
     note over WCM: selective: commits only writers in Uploading;<br/>sibling Writing writers are not pulled in
     WCM->>W: commit() (for each Uploading writer)
     W->>POP: processPendingOperations(...)
-    POP->>Cloud: Upload / Copy / Delete
+    POP->>Cloud: Upload / Copy
     Cloud-->>POP: result
     POP-->>W: Right(newOffset) or Left(error)
     W-->>WCM: Right(()) or Left(SinkError)
@@ -247,7 +247,7 @@ sequenceDiagram
             note over WCM: selective: commits only flushable writers on tp;<br/>schema rollover takes the separate full-fan-out path
             WCM->>W: commit() (for each flushable writer)
             W->>POP: processPendingOperations(...)
-            POP->>Cloud: Upload (→ Copy → Delete if indexing on)
+            POP->>Cloud: Upload (→ Copy if indexing on)
             Cloud-->>POP: result
             POP-->>W: Right(newOffset) or Left(error)
             W-->>WCM: result
@@ -293,8 +293,8 @@ sequenceDiagram
 | Upload (live commit) | `NonExistingFileError` + `escalateOnCancel=true` → `FatalCloudSinkError` → `FatalConnectException` | Writer stays `Uploading` until `cleanUp(tp)` → `close()` | Task fails immediately under all error policies. Connect restarts; `IndexManagerV2.open` reads master lock and seeks consumer back to `committedOffset`. Records re-delivered from Kafka. | No data loss (master lock not advanced) |
 | Upload (dead-worker recovery) | `NonExistingFileError` + `escalateOnCancel=false` → graceful clear | `NoWriter(oldCommittedOffset)` | Old committed offset preserved in memory. Records re-delivered from Kafka. | No data loss. Records re-written on re-delivery. |
 | Upload | Fatal escalation (other non-`NonFatal` error) | `NoWriter` after `cleanUp` | `cleanUp` evicts caches; task restarts; restart seeks from master lock | No data loss (master lock not advanced) |
-| Copy | Any error | Fatal. `cleanUp` runs. Granular lock retains `PendingState=[Copy, Delete]`. | On next `put()` (in-place rollback path, LC-2451) or task restart: `ensureGranularLock` detects `PendingState`, replays Copy and Delete against the still-present `.temp-upload/<uuid>` object | No data loss |
-| Delete | `FileDeleteError` → `NonFatal` | `Uploading` (preserved) | `recommitPending` on next `put()` builds a new chain; the un-deleted `.temp-upload/<uuid1>` object is orphaned but the data is at the final path | No data loss. Orphaned `.temp-upload/<uuid>` accumulates and must be reaped by an operator-managed bucket lifecycle policy until a dedicated sweep ships in a follow-up ticket. |
+| Copy | Any error | Fatal. `cleanUp` runs. Granular lock retains `PendingState=[Copy]`. | On next `put()` (in-place rollback path, LC-2451) or task restart: `ensureGranularLock` detects `PendingState`, replays the Copy against the still-present `.temp-upload/<uuid>` object | No data loss |
+| Delete (legacy locks only) | `FileDeleteError` → `NonFatal` | `Uploading` (preserved) | Legacy locks only: a failed Delete is NonFatal. It is reached only through recovery, so it fails the task from `open()`, or is retried under RETRY inside `put()`. The same lock is then replayed. No new chain is built and no temp is orphaned (the move has already removed it). | No data loss. |
 | Staging file deleted externally (rebalance or crash) | N/A -- `toNoWriter` called by `Writer.close()` during `close()` | `NoWriter` (via `close()`, not `toNoWriter`) | Consumer seeks from master lock's `committedOffset + 1`. Records re-delivered from Kafka. | No data loss (master lock floor is preserved) |
 | Task crash after commit, before `preCommit` | N/A | N/A (process dies) | Restart reads granular/master lock from cloud; deduplication via `shouldSkip` | No data loss, possible replay (no duplication) |
 | `preCommit` master lock write fails | N/A | No offset returned to Kafka Connect | Consumer offset frozen. Granular locks preserved (GC skipped). On crash, replay from stale master offset; granular locks deduplicate. | No data loss, no duplication |
@@ -388,10 +388,8 @@ sequenceDiagram
     WM->>W: commit() -- same staging file, new uuid3
     W->>Cloud: Upload staging file to .temp-upload/uuid3/...
     Cloud-->>W: Right(eTag)
-    W->>Cloud: Write lock with PendingState=[Copy uuid3, Delete uuid3]
+    W->>Cloud: Write lock with PendingState=[Copy uuid3]
     W->>Cloud: Copy .temp-upload/uuid3/... to final path
-    W->>Cloud: Write lock with PendingState=[Delete uuid3]
-    W->>Cloud: Delete .temp-upload/uuid3/...
     W->>Cloud: Write lock with committedOffset=pendingOffset
     W-->>WM: Right(Some(pendingOffset))
     W->>W: toNoWriter(Some(pendingOffset))
@@ -425,7 +423,7 @@ sequenceDiagram
     KC->>CST: put(records) -- poll N
     CST->>WM: recommitPending()
     WM->>W: commit() [escalateOnCancel=true]
-    W->>POP: processPendingOperations([Upload, Copy, Delete], escalateOnCancel=true)
+    W->>POP: processPendingOperations([Upload, Copy], escalateOnCancel=true)
     POP->>Cloud: uploadFile(missingFile, ...)
     Cloud-->>POP: Left(NonExistingFileError)
     note over POP: escalateLiveCancel: best-effort fnIndexUpdate\nthen returns Left(FatalCloudSinkError)
@@ -451,7 +449,7 @@ The task fails immediately. Kafka Connect schedules a restart. On restart, `Inde
 
 ### Dead-worker recovery path (`escalateOnCancel=false`, called from `IndexManagerV2.open`)
 
-When `IndexManagerV2.open` finds a granular lock with `PendingState` that includes an Upload, it attempts to complete the pending chain with `escalateOnCancel=false`. If the staging file is gone (the previous task instance crashed between Upload completion and the Copy/Delete tail), the missing-file is treated as a graceful cancellation: the lock is cleared and the consumer re-delivers the records.
+When `IndexManagerV2.open` finds a granular lock with `PendingState` that includes an Upload, it attempts to complete the pending chain with `escalateOnCancel=false`. If the staging file is gone (the previous task instance crashed between Upload completion and the Copy), the missing-file is treated as a graceful cancellation: the lock is cleared and the consumer re-delivers the records.
 
 ```mermaid
 sequenceDiagram
@@ -467,7 +465,7 @@ sequenceDiagram
     KC->>CST: put(records) -- offsets 0..N
     CST->>WM: recommitPending()
     WM->>W: commit() [escalateOnCancel=false]
-    W->>POP: processPendingOperations([Upload, Copy, Delete], escalateOnCancel=false)
+    W->>POP: processPendingOperations([Upload, Copy], escalateOnCancel=false)
     POP->>Cloud: uploadFile(missingFile, ...)
     Cloud-->>POP: Left(NonExistingFileError)
     note over POP: escalateOnCancel=false → graceful clear
@@ -518,13 +516,13 @@ Because `committedOffset` in the master lock only advances via `preCommit` → `
 
 ## In-place rollback after a fatal `put()` error (LC-2451)
 
-When a `FatalCloudSinkError` surfaces from `Writer.commit` (e.g. a mid-chain Copy failure), `CloudSinkTask.handleErrors` calls `WriterManager.cleanUp(tp)`. This closes writers, evicts granular lock caches, and clears the per-partition high-watermark -- but it deliberately preserves the master-lock eTag and `seekedOffsets` in `IndexManagerV2`, because the partition is still owned by this task instance.
+When a `FatalCloudSinkError` surfaces from `Writer.commit` (e.g. a failed Copy), `CloudSinkTask.handleErrors` calls `WriterManager.cleanUp(tp)`. This closes writers, evicts granular lock caches, and clears the per-partition high-watermark -- but it deliberately preserves the master-lock eTag and `seekedOffsets` in `IndexManagerV2`, because the partition is still owned by this task instance.
 
-Kafka Connect then retries `put()` with the same batch. The granular lock in cloud storage still contains the `PendingState` recording the in-flight `(Copy uuid, Delete uuid)` tail. The next `put()` → `createWriter` → `ensureGranularLock` detects the `PendingState` and resolves it (completes Copy and Delete) before the writer proceeds. No data is lost.
+Kafka Connect then retries `put()` with the same batch. The granular lock in cloud storage still contains the `PendingState` recording the in-flight `(Copy uuid)` step. The next `put()` → `createWriter` → `ensureGranularLock` detects the `PendingState` and resolves it (completes the Copy) before the writer proceeds. No data is lost.
 
 This is the LC-2451 in-place rollback path. See [datalake-exactly-once-partitionby.md -- In-place rollback after a fatal `put()` error](datalake-exactly-once-partitionby.md#in-place-rollback-after-a-fatal-put-error-lc-2451--zd-2451) for the full analysis.
 
-With the transient upload fix, this path is only reached for **mid-chain failures** (Copy or Delete). Transient Upload failures no longer escalate to Fatal.
+With the transient upload fix, this path is only reached for a **failed Copy**. Transient Upload failures no longer escalate to Fatal.
 
 ---
 
@@ -533,8 +531,8 @@ With the transient upload fix, this path is only reached for **mid-chain failure
 Three invariants jointly ensure no record is ever permanently lost.
 
 **I1 -- Cloud durability.** A record at offset N is *durable in cloud storage* if and only if one of:
-- Its `Writer.commit` phase chain completed successfully (all of Upload, Copy, Delete ran; lock file written without `PendingState`), OR
-- The chain completed through Phase 1 (Upload) and the granular/master lock file records a `PendingState` describing the remaining `(Copy, Delete)` operations. The uploaded bytes exist at `.temp-upload/<uuid>` and will be moved to the final path on the next `ensureGranularLock` or restart.
+- Its `Writer.commit` phase chain completed successfully (both Upload and Copy ran; lock file written without `PendingState`), OR
+- The chain completed through Phase 1 (Upload) and the granular/master lock file records a `PendingState` describing the remaining `(Copy)` operation. The uploaded bytes exist at `.temp-upload/<uuid>` and will be moved to the final path on the next `ensureGranularLock` or restart.
 
 **I2 -- Kafka recoverability.** A record at offset N is *recoverable from Kafka* if and only if Kafka's committed consumer offset for the partition is at or below N. The consumer group will re-deliver N on the next `open()` call.
 
@@ -556,7 +554,7 @@ I3 holds by construction:
 
 ## NoIndexManager mode (`exactly.once.enable=false`): at-least-once contract on the live fail-fast path
 
-When `connect.<prefix>.exactly.once.enable=false`, `WriterManagerCreator.from` wires in `NoIndexManager` instead of `IndexManagerV2`. The three-phase Upload → Copy → Delete chain collapses to a single direct upload: there are no granular locks, no master locks, no `PendingState`, and no eTag-conditional writes.
+When `connect.<prefix>.exactly.once.enable=false`, `WriterManagerCreator.from` wires in `NoIndexManager` instead of `IndexManagerV2`. The two-step Upload → Copy chain collapses to a single direct upload: there are no granular locks, no master locks, no `PendingState`, and no eTag-conditional writes.
 
 **Fail-fast still applies.** Even in `NoIndexManager` mode, a missing staging file during a live commit (`escalateOnCancel=true`) raises a `FatalCloudSinkError` and ultimately a `FatalConnectException`. The at-least-once guarantee is maintained by the combination of:
 

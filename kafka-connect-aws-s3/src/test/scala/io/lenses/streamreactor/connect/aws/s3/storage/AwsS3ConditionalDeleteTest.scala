@@ -81,7 +81,7 @@ class AwsS3ConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
     captor.getValue
   }
 
-  // ---- deleteFile: the commit chain's temp delete, by path --------------------------------
+  // ---- deleteFile: a legacy chain's temp delete, by path --------------------------------
 
   test("deleteFile deletes by path and sends no If-Match") {
     val s3 = client()
@@ -93,7 +93,7 @@ class AwsS3ConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
     (sent.bucket(), sent.key(), Option(sent.ifMatch())) shouldBe ((bucket, "tmp/a", None))
   }
 
-  test("the commit chain's temp delete reaches S3 with no If-Match, whatever token the chain carries") {
+  test("a legacy chain's temp delete reaches S3 with no If-Match, whatever token the chain carries") {
     val s3 = client()
     Mockito.doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(anyDelete())
     val processor = new DeleteOperationProcessor(storage(s3, batchDelete = true))

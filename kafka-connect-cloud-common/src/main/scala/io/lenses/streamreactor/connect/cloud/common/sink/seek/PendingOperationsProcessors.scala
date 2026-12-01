@@ -272,7 +272,7 @@ class PendingOperationsProcessors(
         case None =>
           // The head IS the last (or only) op in the chain. Currently reachable for:
           //   - UploadOperation: TODAY only in NoIndexManager mode (indexingEnabled=false), where
-          //     Writer.commit builds the single-op chain [Upload] (Writer.scala:164-167). NOT
+          //     Writer.commit builds the single-op chain [Upload]. NOT
           //     reachable from IndexManagerV2-backed writers TODAY because the only persisted-
           //     pendingState write happens AFTER an op succeeds with the REMAINING ops, so a
           //     single-op [Upload] pendingState cannot be deserialized from a master/granular
@@ -280,12 +280,14 @@ class PendingOperationsProcessors(
           //     constraint -- a future change that lets [Upload] alone be persisted would make
           //     this branch reachable in indexed mode too, so the live-vs-recovery split below
           //     MUST stay symmetric with the multi-op (Some(furtherOps)) branch.
-          //   - DeleteOperation: NORMAL last-op for IndexManagerV2-backed [Upload, Copy, Delete]
-          //     chains, reached via recursion after Upload and Copy have succeeded.
-          //   - CopyOperation: reachable in `CommitMode.Batch`, whose chain is Copy-only (see
-          //     `WriterCommitManager.commitBatch`) and so can be exhausted down to a single
-          //     remaining Copy; also reachable on legacy-lock recovery (`IndexManagerV2`) from a
-          //     single-op `[Copy]` chain left by a batch commit's `open()` recovery.
+          //   - CopyOperation: the NORMAL last-op. Granular `Writer.commit` builds
+          //     [Upload, Copy], so the Copy is last once the Upload has succeeded. Batch mode
+          //     (`CommitMode.Batch`) builds a Copy-only chain (see `WriterCommitManager.commitBatch`)
+          //     that can be exhausted down to a single remaining Copy; the same single-op `[Copy]`
+          //     chain is also reachable on recovery (`IndexManagerV2`) after a batch commit's
+          //     `open()` recovery.
+          //   - DeleteOperation: only in chains written by older versions ([Copy, Delete] and
+          //     [Delete]), resolved here during recovery. New chains never end in a Delete.
           // Future maintainers must NOT add a multi-op-style `UploadOperation` branch here that
           // would conflict with the `Some(furtherOps)` handling, and must NOT escalate Delete
           // last-op errors to Fatal (Delete failures stay NonFatal -- preserves current
@@ -320,9 +322,11 @@ class PendingOperationsProcessors(
                 topicPartition,
               ).asLeft
 
-            // Non-Upload, non-Copy last-op errors (Delete) stay NonFatal -- preserves current
-            // behaviour: a Delete is hygiene-only (the Copy already landed the data), so a
-            // failure here is retried by the orphan sweep, not the commit path.
+            // Non-Upload, non-Copy last-op errors stay NonFatal. This arm applies to a failed
+            // Delete in a legacy chain ([Copy, Delete] or [Delete] written by an older version),
+            // so it is reached only through recovery. The Delete is hygiene-only (the Copy already
+            // landed the data); the lock is left unchanged, so recovery or the next `put()`
+            // replays the Delete.
             case (_, Left(uploadErr)) =>
               logger.error(
                 s"[${connectorTaskId.show}] Error encountered while processing $head: ${uploadErr.message()}",

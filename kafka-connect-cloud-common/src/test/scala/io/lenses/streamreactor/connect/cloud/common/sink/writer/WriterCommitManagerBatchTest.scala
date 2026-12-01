@@ -698,7 +698,7 @@ class WriterCommitManagerBatchTest
     commitManager(im, sourceOf("A" -> wA, "B" -> wB), commitMode = CommitMode.Granular)
       .commitFlushableWritersForTopicPartition(tp).value
 
-    // Granular selective commit: only A committed, and it went through the Upload/Copy/Delete
+    // Granular selective commit: only A committed, and it went through the Upload/Copy
     // chain, so nothing is left under the batch temp prefix.
     finalKeys() shouldBe Seq("data/orders/0/a.json")
     wB.currentWriteState shouldBe a[Writing]

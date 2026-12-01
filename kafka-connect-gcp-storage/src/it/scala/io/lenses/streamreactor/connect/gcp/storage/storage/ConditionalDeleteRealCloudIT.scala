@@ -68,9 +68,10 @@ import scala.util.Try
  * [[ConditionalDeleteRealCloudIT.Usage]]. Without a bucket every test is canceled and no client is
  * built.
  *
- * A granular commit's chain (upload to a temp path, copy to the final path, delete the temp) also
- * runs through `PendingOperationsProcessors`, carrying the upload's generation into the copy and the
- * delete as `Writer.commit` does.
+ * A granular commit's chain (upload to a temp path, copy to the final path; the move removes the
+ * temp, and a legacy chain's Delete is checked separately) also runs through
+ * `PendingOperationsProcessors`, carrying the upload's generation into the copy as `Writer.commit`
+ * does.
  *
  * The client is built by `GCPStorageClientCreator` with the connector's own auth modes:
  *  - `gcs.credentials.file`: `FileAuthMode`, a service-account key file;
@@ -250,9 +251,68 @@ class ConditionalDeleteRealCloudIT
     si.getBlobAsString(b, k).value shouldBe "v2"
   }
 
-  test("GCS: the commit chain uploads to a temp path, copies it to the final path and deletes the temp") {
+  test("GCS: the commit chain uploads to a temp path and copies it to the final path; the move removes the temp") {
     val b         = bucket
     val prefix    = key("commit-chain")
+    val temp      = s"$prefix/.temp-upload/${UUID.randomUUID()}"
+    val finalPath = s"$prefix/final/records.json"
+    val content   = s"commit chain ${UUID.randomUUID()}"
+    val local     = Files.createTempFile("commit-chain-it", ".json")
+    var uploaded  = Option.empty[String]
+    implicit val taskId: ConnectorTaskId = ConnectorTaskId("conditional-delete-it", 1, 0)
+    // The real interface; only records the token its upload returns.
+    val si = new GCPStorageStorageInterface(taskId, storage, None) {
+      override def uploadFile(source: UploadableFile, b: String, path: String): Either[UploadError, String] = {
+        val result = super.uploadFile(source, b, path)
+        uploaded = result.toOption
+        result
+      }
+    }
+    val tp              = Topic("conditional-delete-it").withPartition(0)
+    val committed       = Offset(41)
+    val pending         = Offset(42)
+    val updates         = ListBuffer.empty[(Option[Offset], Option[PendingState])]
+    var tempAfterUpload = Option.empty[Boolean]
+    val fnIndexUpdate: (TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]] =
+      (_, offset, state) => {
+        if (updates.isEmpty) tempAfterUpload = Some(exists(b, temp))
+        updates += offset -> state
+        Right(offset)
+      }
+    try {
+      Files.write(local, content.getBytes(StandardCharsets.UTF_8))
+      val ops = NonEmptyList.of[FileOperation](
+        UploadOperation(b, local.toFile, temp),
+        CopyOperation(b, temp, finalPath, "placeholder"),
+      )
+
+      val result = new PendingOperationsProcessors(si).processPendingOperations(
+        tp,
+        Some(committed),
+        PendingState(pending, ops),
+        fnIndexUpdate,
+        escalateOnCancel = true,
+        stagingFile      = Some(local.toFile),
+      )
+
+      val token = uploaded.getOrElse(fail("the upload returned no token"))
+      info(s"GCS upload generation carried into the copy: $token")
+      result shouldBe Right(Some(pending))
+      tempAfterUpload shouldBe Some(true)
+      si.getBlobAsString(b, finalPath).value shouldBe content
+      exists(b, temp) shouldBe false
+      updates.toList shouldBe List(
+        Some(committed) -> Some(PendingState(pending,
+                                             NonEmptyList.of[FileOperation](CopyOperation(b, temp, finalPath, token)),
+        )),
+        Some(pending) -> None,
+      )
+    } finally { val _ = Try(Files.deleteIfExists(local)) }
+  }
+
+  test("GCS: a legacy [Upload, Copy, Delete] chain still resolves") {
+    val b         = bucket
+    val prefix    = key("legacy-commit-chain")
     val temp      = s"$prefix/.temp-upload/${UUID.randomUUID()}"
     val finalPath = s"$prefix/final/records.json"
     val content   = s"commit chain ${UUID.randomUUID()}"

@@ -48,7 +48,8 @@ includes a GCS `exactly.once.enable` on/off contrast; record size at 0ms; and a 
 delta) and prints two plain-text tables at the end: measured results (median of several
 iterations per scenario) and a GCS-vs-HTTP deviation table. The results table reports both `Ops`
 (every latency-charged storage call) and `Flushes` (uploaded data files) so GCS's per-round-trip
-amortisation is shown honestly. Expect it to take a few minutes -- most of that time is the
+amortisation is shown honestly. A `Commit ms` column shows the mean commit duration read from
+the GCS task's commit timer (`-` for HTTP). Expect it to take a few minutes -- most of that time is the
 benchmark itself doing real work, not sbt overhead.
 
 To reproduce or extend the analysis, edit

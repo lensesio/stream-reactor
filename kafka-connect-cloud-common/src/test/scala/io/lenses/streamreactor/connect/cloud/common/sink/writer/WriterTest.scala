@@ -30,12 +30,16 @@ import io.lenses.streamreactor.connect.cloud.common.sink.SinkError
 import io.lenses.streamreactor.connect.cloud.common.sink.commit.CommitPolicy
 import io.lenses.streamreactor.connect.cloud.common.sink.conversion.NullSinkData
 import io.lenses.streamreactor.connect.cloud.common.sink.naming.ObjectKeyBuilder
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.CopyOperation
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.DeleteOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.IndexManager
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingOperationsProcessors
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.PendingState
+import io.lenses.streamreactor.connect.cloud.common.sink.seek.UploadOperation
 import io.lenses.streamreactor.connect.cloud.common.storage.FileMetadata
 import org.apache.kafka.connect.data.Schema
 import org.mockito.Answers
+import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchersSugar
 import org.mockito.MockitoSugar
 import org.scalatest.EitherValues
@@ -674,6 +678,87 @@ class WriterTest extends AnyFunSuiteLike with Matchers with MockitoSugar with Ar
     result.value shouldBe ()
     writer.isIdle shouldBe true
     writer.getCommittedOffset shouldBe Some(newOffset)
+  }
+
+  /**
+   * With indexing enabled, the granular commit chain is [Upload, Copy]: `mvFile` moves the
+   * object, so no trailing Delete is written to the lock.
+   */
+  test("commit with indexing enabled builds an [Upload, Copy] chain with no Delete") {
+    val pendingOps   = mock[PendingOperationsProcessors]
+    val localIndexer = mock[IndexManager]
+    when(localIndexer.indexingEnabled).thenReturn(true)
+
+    val finalPath = "path/to/object"
+
+    when(
+      pendingOps.processPendingOperations(
+        any[TopicPartition],
+        any[Option[Offset]],
+        any[PendingState],
+        any[(TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]]],
+        any[Boolean],
+        any[Option[String]],
+        any[Option[File]],
+      ),
+    ).thenReturn(Right(Some(Offset(55))))
+
+    when(objectKeyBuilder.build(any[Offset], any[Offset], any[Long], any[Long], any[Long]))
+      .thenReturn(Right(CloudLocation("bucket", path = Some(finalPath))))
+
+    val tmpFile = File.createTempFile("writer-chain-", ".tmp")
+    tmpFile.deleteOnExit()
+
+    val writer = new Writer[FileMetadata](
+      topicPartition,
+      commitPolicy,
+      localIndexer,
+      () => Right(tmpFile),
+      objectKeyBuilder,
+      _ => Right(formatWriter),
+      schemaChangeDetector,
+      pendingOps,
+    )
+
+    writer.forceWriteState(
+      Uploading(
+        CommitState(topicPartition, Some(Offset(40))),
+        tmpFile,
+        firstBufferedOffset     = Offset(50),
+        uncommittedOffset       = Offset(55),
+        earliestRecordTimestamp = 1L,
+        latestRecordTimestamp   = 2L,
+        recordCount             = 1L,
+      ),
+    )
+
+    writer.commit.value shouldBe ()
+
+    val pendingCaptor = ArgumentCaptor.forClass(classOf[PendingState])
+    verify(pendingOps).processPendingOperations(
+      any[TopicPartition],
+      any[Option[Offset]],
+      pendingCaptor.capture(),
+      any[(TopicPartition, Option[Offset], Option[PendingState]) => Either[SinkError, Option[Offset]]],
+      any[Boolean],
+      any[Option[String]],
+      any[Option[File]],
+    )
+
+    val ops = pendingCaptor.getValue.pendingOperations.toList
+    ops should have size 2
+    ops.exists(_.isInstanceOf[DeleteOperation]) shouldBe false
+
+    ops match {
+      case List(upload: UploadOperation, copy: CopyOperation) =>
+        copy.source shouldBe upload.destination
+        val tempPrefix = s".temp-upload/${topicPartition.topic}/${topicPartition.partition}/"
+        upload.destination should startWith(tempPrefix)
+        upload.destination should endWith(finalPath)
+        copy.destination shouldBe finalPath
+      case other =>
+        fail(s"Expected [UploadOperation, CopyOperation] but got $other")
+    }
   }
 
   // ─── OS edge cases — staging file + 0-byte flush ───────────────────────────────────────────

@@ -32,7 +32,6 @@ import io.lenses.streamreactor.connect.cloud.common.sink.commit.CommitPolicy
 import io.lenses.streamreactor.connect.cloud.common.sink.conversion.ToAvroDataConverter
 import io.lenses.streamreactor.connect.cloud.common.sink.naming.ObjectKeyBuilder
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.CopyOperation
-import io.lenses.streamreactor.connect.cloud.common.sink.seek.DeleteOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.FileOperation
 import io.lenses.streamreactor.connect.cloud.common.sink.metrics.CloudSinkMetrics
 import io.lenses.streamreactor.connect.cloud.common.sink.seek.IndexManager
@@ -370,10 +369,11 @@ class Writer[SM <: FileMetadata](
                   s".temp-upload/${topicPartition.topic}/${topicPartition.partition}/$tempFileUuid",
                 )
 
+                // `mvFile` moves the object on every backend, so the Copy also removes the temp.
+                // Batch mode omits the Delete for the same reason.
                 NonEmptyList.of[FileOperation](
                   UploadOperation(key.bucket, file, tempFileName),
                   CopyOperation(key.bucket, tempFileName, path, "placeholder"),
-                  DeleteOperation(key.bucket, tempFileName, "placeholder"),
                 )
               } else
                 NonEmptyList.of[FileOperation](

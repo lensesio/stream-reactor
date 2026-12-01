@@ -331,7 +331,7 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
    * One task instance driving one `IndexManagerV2` the way `WriterManager` and `Writer` do: a writer
    * is created on the first record for a key (`ensureGranularLock`, then a skip floor of the max of
    * the key's lock and the master floor), a record at or below the floor is skipped, a commit runs
-   * the `[Upload temp, Copy temp -> final, Delete temp]` chain, and an idle writer is closed after
+   * the `[Upload temp, Copy temp -> final]` chain, and an idle writer is closed after
    * its commit, so its key is eligible for GC at the next pre-commit.
    */
   final private class Task(h: TwoInstanceHarness, instance: Int) {
@@ -369,7 +369,6 @@ class GcReloadRaceTest extends AnyFunSuite with Matchers with EitherValues with 
       val ops = NonEmptyList.of[FileOperation](
         UploadOperation(h.bucket, local, temp),
         CopyOperation(h.bucket, temp, finalPath, "placeholder"),
-        DeleteOperation(h.bucket, temp, "placeholder"),
       )
       val result = pop.processPendingOperations(
         tp,

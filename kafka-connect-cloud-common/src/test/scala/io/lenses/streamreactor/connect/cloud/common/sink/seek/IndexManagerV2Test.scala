@@ -3161,8 +3161,9 @@ class IndexManagerV2Test
 
   /**
    * A lock with no committed offset and a PendingState: the shape a key's first commit writes
-   * (`[Upload, Copy, Delete]` recorded before the upload, from `None`), left behind when the task
-   * dies mid-chain. The master lock in `setupSweepMocks` is at offset 100.
+   * (`[Copy]` recorded after the upload, from `None`), left behind when the task
+   * dies mid-chain. The sweep ignores the operations, so the fixture's legacy `[Delete]` stands
+   * in for them. The master lock in `setupSweepMocks` is at offset 100.
    */
   private def sweepFirstCommitShape(pendingOffset: Long): Seq[Seq[String]] = {
     val tp              = Topic("topic1").withPartition(0)

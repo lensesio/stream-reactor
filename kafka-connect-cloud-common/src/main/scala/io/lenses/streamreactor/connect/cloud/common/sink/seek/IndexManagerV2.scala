@@ -1685,9 +1685,9 @@ class IndexManagerV2(
    *
    * If a PendingState is found, it is resolved (completed or rolled back) **before** the
    * offset and eTag are cached. A PendingState means the previous task instance crashed
-   * mid-commit, between phases of the Upload → Copy → Delete protocol. The lock file
-   * records which operations were still in flight. Resolution cannot be deferred for two
-   * reasons:
+   * mid-commit, between phases of the Upload → Copy protocol (older versions also wrote a
+   * trailing Delete). The lock file records which operations were still in flight. Resolution
+   * cannot be deferred for two reasons:
    *
    *  - '''Offset indeterminacy''': The `committedOffset` stored alongside a PendingState
    *    reflects the state ''before'' the interrupted commit. If the pending operations

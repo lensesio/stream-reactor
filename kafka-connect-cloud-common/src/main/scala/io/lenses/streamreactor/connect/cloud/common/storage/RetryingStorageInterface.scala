@@ -31,7 +31,8 @@ import java.time.Instant
 /**
  * Decorator around [[StorageInterface]] that adds bounded exponential-backoff
  * retry for transient network failures on the commit-chain Copy (`mvFile`) and
- * Delete (`deleteFile`) operations.
+ * Delete (`deleteFile`) operations. Only a legacy chain's trailing Delete calls `deleteFile`;
+ * new granular commit chains do not.
  *
  * Only these two methods are retried because:
  *   - Both are idempotent: the final destination key is deterministic (Copy) and

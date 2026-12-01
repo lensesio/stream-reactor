@@ -256,7 +256,6 @@ class SweepConditionalDeleteTest extends AnyFunSuite with Matchers with EitherVa
       NonEmptyList.of(
         UploadOperation(h.bucket, local, temp),
         CopyOperation(h.bucket, temp, s"data/topic/0/date=2024-01-01/final-$pendingOffset.json", "placeholder"),
-        DeleteOperation(h.bucket, temp, "placeholder"),
       ),
     )
     h.storage.arm(FailMoveAt(h.bucket, temp))

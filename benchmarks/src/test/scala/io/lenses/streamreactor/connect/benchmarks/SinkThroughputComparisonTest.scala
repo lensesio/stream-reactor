@@ -59,8 +59,8 @@ import scala.concurrent.duration.FiniteDuration
  *     single-GC-pause noise).
  *  2. Egress latency sweep (100/400/900ms) -- compares HTTP `batch.count=1500` and
  *     `batch.count=10000` against GCS, including a GCS `exactly.once.enable=false` variant that
- *     flushes with ~1 latency-charged op per flush (vs ~6-8 with exactly-once on) to make the
- *     amortisation-ratio difference between the two GCS variants explicit.
+ *     flushes with ~1 latency-charged op per flush (vs 4 with exactly-once on; 6 before the temp
+ *     Delete was dropped) to make the amortisation-ratio difference between the two GCS variants explicit.
  *  3. Record size sweep at 0ms latency -- isolates the cost of rendering/serialising larger
  *     payloads (run at 0ms, not 400ms, so the serialisation cost is not swamped by sleep time).
  *  4. Logging-cost delta -- quantifies how much of the HTTP pure-CPU cost is
@@ -177,9 +177,9 @@ class SinkThroughputComparisonTest extends AnyFunSuite {
       val d      = latencyMs.millis
       repeatHttp(family, "http batch=1500", HttpBatchDefault, batchesToRun = 5, warmup = 0, measured = 3, egressLatency = d)
       repeatHttp(family, "http batch=10000 (recommended)", HttpBatchRecommended, batchesToRun = 1, warmup = 0, measured = 3, egressLatency = d)
-      // GCS with exactly-once ON (production default): the commit chain makes ~6-8 latency-charged
-      // storage calls per flush, so records are amortised over many more round-trips than a single
-      // direct upload.
+      // GCS with exactly-once ON (production default): the commit chain makes 4 latency-charged
+      // storage calls per flush (6 before the temp Delete was dropped), so records are amortised
+      // over many more round-trips than a single direct upload.
       repeatGcs(family, "gcs flush=10000", GcsFlushCount, batchesToRun = 1, warmup = 0, measured = 3, egressLatency = d)
       // GCS with exactly-once OFF: each flush is a single direct upload (~1 charged op per flush),
       // so all 10,000 records are amortised over one round-trip.

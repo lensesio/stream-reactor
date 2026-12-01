@@ -25,7 +25,7 @@ package io.lenses.streamreactor.connect.benchmarks
  *                         acknowledged/committed).
  * @param networkOps       number of latency-charged network round-trips performed. For HTTP this
  *                         is the number of HTTP requests; for GCS this is every latency-charged
- *                         storage call (upload + temp-file move/delete + index/lock bookkeeping),
+ *                         storage call (upload + temp-file move + index/lock bookkeeping),
  *                         NOT just the upload count -- see [[flushes]].
  * @param flushes          number of flushes/uploaded files. For HTTP this equals [[networkOps]]
  *                         (one request per batch). For GCS this is the `uploadFile` count (one
@@ -34,6 +34,9 @@ package io.lenses.streamreactor.connect.benchmarks
  *                         latency-charged calls per flush.
  * @param heapUsedDeltaBytes approximate heap growth attributable to the run (best-effort; see
  *                           [[HeapSampler]]).
+ * @param commitTimerMeanMillis mean commit duration in milliseconds, read from the task's commit
+ *                           timer MBean. `None` when the sink does not expose one (HTTP) or no
+ *                           commit was timed.
  */
 final case class BenchResult(
   sink:                String,
@@ -43,6 +46,7 @@ final case class BenchResult(
   networkOps:           Long,
   flushes:              Long,
   heapUsedDeltaBytes:   Long,
+  commitTimerMeanMillis: Option[Double] = None,
 ) {
   def elapsedMillis: Double = elapsedNanos / 1e6
 
@@ -111,10 +115,10 @@ object ResultsTablePrinter {
 
   def printAggregated(results: Seq[AggregatedResult]): String = {
     val header =
-      f"${"Family"}%-24s ${"Variant"}%-34s ${"Sink"}%-5s ${"Iter"}%5s ${"Median rec/s"}%13s ${"Min rec/s"}%11s ${"Max rec/s"}%11s ${"Records"}%9s ${"Ops"}%6s ${"Flushes"}%8s ${"Rec/Op"}%9s ${"Avg Op(ms)"}%11s"
+      f"${"Family"}%-24s ${"Variant"}%-34s ${"Sink"}%-5s ${"Iter"}%5s ${"Median rec/s"}%13s ${"Min rec/s"}%11s ${"Max rec/s"}%11s ${"Records"}%9s ${"Ops"}%6s ${"Flushes"}%8s ${"Rec/Op"}%9s ${"Avg Op(ms)"}%11s ${"Commit ms"}%10s"
     val separator = "-" * header.length
     val rows = results.map { a =>
-      f"${a.family}%-24s ${a.variant}%-34s ${a.sink}%-5s ${a.iterations}%5d ${a.medianRecordsPerSec}%13.1f ${a.minRecordsPerSec}%11.1f ${a.maxRecordsPerSec}%11.1f ${a.sample.records}%9d ${a.sample.networkOps}%6d ${a.sample.flushes}%8d ${a.sample.avgRecordsPerOp}%9.1f ${a.sample.avgOpLatencyMillis}%11.3f"
+      f"${a.family}%-24s ${a.variant}%-34s ${a.sink}%-5s ${a.iterations}%5d ${a.medianRecordsPerSec}%13.1f ${a.minRecordsPerSec}%11.1f ${a.maxRecordsPerSec}%11.1f ${a.sample.records}%9d ${a.sample.networkOps}%6d ${a.sample.flushes}%8d ${a.sample.avgRecordsPerOp}%9.1f ${a.sample.avgOpLatencyMillis}%11.3f ${a.sample.commitTimerMeanMillis.fold("-")(m => f"$m%.3f")}%10s"
     }
     (Seq(header, separator) ++ rows).mkString("\n")
   }

@@ -94,7 +94,7 @@ import scala.collection.mutable
  *
  * How
  *   Instead of wiring the full `Writer` + `WriterManager` + `JsonFormatWriter` stack, the
- *   harness uses a synthetic "pretend writer" that builds the same `[Upload, Copy, Delete]`
+ *   harness uses a synthetic "pretend writer" that builds the same `[Upload, Copy]`
  *   pending-op chain that `Writer.commit` does. This keeps the test deterministic and
  *   focused on the storage / index-manager interaction surface (where the bugs live)
  *   without dragging in the format-writer / object-key-builder / commit-policy layers.
@@ -168,7 +168,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     // Arm a one-shot mvFile failure on the next move from the synthetic writer's temp
     // path. The first commit writes the temp blob, then mvFile fails -> commit returns
     // an error -> we Crash and reboot. The pending state on the lock file points at the
-    // remaining [Copy, Delete] ops, which the recovery path drives to completion.
+    // remaining [Copy] op, which the recovery path drives to completion.
     val finalPath = h.expectedFinalPath(tp0, None, 5L)
     val tempPath  = h.predictTempPathFor(tp0, None, 5L)
     val ops = List[Op](
@@ -187,21 +187,39 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     h.ks(tp0).toList shouldBe List(6L)
   }
 
-  test("crash after copy before delete: replay cleans temp and delivers once") {
-    // Similar shape, but failure is injected on the temp-cleanup deleteFile. Recovery
-    // re-runs the remaining Delete, which is idempotent -- the temp blob was already
-    // moved, so it does not exist and deletion is a no-op. End state: final blob present,
-    // no temp file leftover.
-    val tempPath = h.predictTempPathFor(tp0, None, 7L)
+  test("crash after copy before final lock write: replay is idempotent and delivers once") {
+    // Corrupt the eTag handed back by the next master-lock write. The lock write after the
+    // Upload persists PendingState=[Copy] but caches a bogus eTag, so the Copy lands and the
+    // final lock write fails its If-Match. After Crash, open() replays [Copy]: mvFile finds
+    // the source gone and the destination present, and returns success. End state: final
+    // blob present, no temp file leftover.
+    val tempPath   = h.predictTempPathFor(tp0, None, 7L)
+    val finalPath  = h.expectedFinalPath(tp0, None, 7L)
+    val masterPath = h.masterLockPath(tp0)
     val ops = List[Op](
       Assign(Set(tp0)),
       Write(tp0, None, 7L),
-      InjectFailDelete(tempPath),
-      Commit(tp0), // expected to fail on temp cleanup
-      Crash,
-      PreCommit(tp0, 100L),
+      InjectCorruptETag(masterPath),
+      Commit(tp0), // expected to fail on the final lock write
     )
     h.run(ops, expectCommitErrors = true)
+    h.lastCommitError should not be empty
+    // The Copy landed, and the lock still records only that Copy, with nothing committed.
+    h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
+    h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
+    val lock = h.storage.getBlobAsObject[IndexFile](h.bucket, masterPath)
+      .getOrElse(throw new AssertionError(s"master lock missing at $masterPath"))
+      .wrappedObject
+    lock.committedOffset shouldBe None
+    lock.pendingState.map(_.pendingOffset) shouldBe Some(Offset(7L))
+    lock.pendingState.map(
+      _.pendingOperations.toList.map {
+        case CopyOperation(_, source, destination, _) => s"Copy($source -> $destination)"
+        case other                                    => other.getClass.getSimpleName
+      },
+    ) shouldBe Some(List(s"Copy($tempPath -> $finalPath)"))
+
+    h.run(List[Op](Crash, PreCommit(tp0, 100L)))
     h.persistedOffsets(tp0) shouldBe Set(7L)
     h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
     // K = max(committed)+1 = 7+1 = 8; recovery seeded committed[(tp0,None)]=7 via open().
@@ -325,13 +343,13 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     h.persistedOffsetsForPk(tp0, Some("pk-a")) shouldBe Set(1L, 2L)
   }
 
-  // (a) Copy/Delete pending recovery via getSeekedOffsetForPartitionKey (loadGranularLock)
+  // (a) Copy pending recovery via getSeekedOffsetForPartitionKey (loadGranularLock)
   test(
-    "PARTITIONBY: Copy/Delete pending recovery resolves via getSeekedOffsetForPartitionKey (loadGranularLock path)",
+    "PARTITIONBY: Copy pending recovery resolves via getSeekedOffsetForPartitionKey (loadGranularLock path)",
   ) {
     // Crash after Upload (temp blob written, Copy fails). On reboot, LoadGranularLock
     // triggers getSeekedOffsetForPartitionKey -> loadGranularLock -> resolveAndCacheGranularLock,
-    // which replays [Copy, Delete] from the still-present temp blob. Final blob arrives
+    // which replays [Copy] from the still-present temp blob. Final blob arrives
     // at the expected path; no orphaned temp remains.
     val pk        = "pk-load"
     val tempPath  = h.predictTempPathFor(tp0, Some(pk), 20L)
@@ -339,7 +357,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     val ops = List[Op](
       Assign(Set(tp0)),
       Write(tp0, Some(pk), 20L),
-      InjectFailMove(tempPath), // Copy will fail; lock records PendingState=[Copy, Delete]
+      InjectFailMove(tempPath), // Copy will fail; lock records PendingState=[Copy]
       Commit(tp0),              // expected to fail
       Crash,
       LoadGranularLock(tp0, pk), // triggers getSeekedOffsetForPartitionKey -> loadGranularLock;
@@ -353,18 +371,18 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     h.ks(tp0).toList shouldBe List(21L)
   }
 
-  // (b) Copy/Delete pending recovery via ensureGranularLock (resolveAndCacheGranularLock path)
-  test("PARTITIONBY: Copy/Delete pending recovery resolves via ensureGranularLock (resolveAndCacheGranularLock path)") {
+  // (b) Copy pending recovery via ensureGranularLock (resolveAndCacheGranularLock path)
+  test("PARTITIONBY: Copy pending recovery resolves via ensureGranularLock (resolveAndCacheGranularLock path)") {
     // Same crash-after-Upload scenario as (a), but recovery is triggered by a subsequent
     // commitOne call that exercises ensureGranularLock -> resolveAndCacheGranularLock,
-    // completing [Copy, Delete] for the old commit before processing the new one.
+    // completing [Copy] for the old commit before processing the new one.
     val pk       = "pk-ensure"
     val tempPath = h.predictTempPathFor(tp0, Some(pk), 21L)
     val ops = List[Op](
       Assign(Set(tp0)),
       Write(tp0, Some(pk), 21L),
       InjectFailMove(tempPath), // Copy will fail
-      Commit(tp0),              // fails mid-chain; temp blob still present in storage
+      Commit(tp0),              // fails on the last-step Copy; temp blob still present in storage
       Crash,
       Write(tp0, Some(pk), 22L), // new record; ensureGranularLock detects and resolves PendingState
       Commit(tp0),               // recovery + new commit both succeed
@@ -380,7 +398,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
   // (c) crash-after-Copy-before-lock-update idempotence (mvFile source absent + dest present)
   test("PARTITIONBY: crash-after-Copy idempotence: recovery does not escalate when source absent and dest present") {
     // Simulate the scenario where Copy already ran (final blob present, temp blob absent)
-    // but the lock still records PendingState=[Copy, Delete] because the lock write after
+    // but the lock still records PendingState=[Copy] because the lock write after
     // Copy failed (CAS mismatch via CorruptETag). Recovery must NOT raise FatalCloudSinkError:
     // it uses InMemoryStorageInterface.mvFile's idempotence (source absent + dest present -> Right(())).
     val pk        = "pk-idempotent"
@@ -399,7 +417,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
 
     // Manipulate the granular lock to simulate crash-after-Copy:
-    // final blob stays present, but lock is reset to PendingState=[Copy, Delete].
+    // final blob stays present, but lock is reset to PendingState=[Copy].
     val manipulateOps = List[Op](
       ManipulateGranularLock(
         tp0,
@@ -407,6 +425,43 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
         Some(
           PendingState(
             Offset(5L),
+            NonEmptyList.of(
+              CopyOperation(h.bucket, tempPath, finalPath, "placeholder"),
+            ),
+          ),
+        ),
+      ),
+      Crash,                    // clear IndexManagerV2 cache so recovery re-reads storage
+      LoadGranularLock(tp0, pk),// triggers loadGranularLock -> idempotent Copy
+    )
+    h.run(manipulateOps)
+    // Final blob still present (idempotent Copy did not destroy it), temp still absent.
+    h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
+    h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
+    h.persistedOffsetsForPk(tp0, Some(pk)) shouldBe Set(5L)
+  }
+
+  // (c-legacy) the same crash-after-Copy state, but in a lock that still carries the trailing Delete
+  test("(c-legacy) PARTITIONBY: crash-after-Copy idempotence with a legacy [Copy, Delete] lock") {
+    // As (c), but the lock holds PendingState=[Copy, Delete]: a legacy lock written by an older
+    // version. Recovery replays the idempotent Copy, then the Delete of the already-moved temp,
+    // which finds nothing to delete and succeeds. It must not raise.
+    val pk        = "pk-idempotent-legacy"
+    val tempPath  = h.predictTempPathFor(tp0, Some(pk), 5L)
+    val finalPath = h.expectedFinalPath(tp0, Some(pk), 5L)
+
+    h.run(List[Op](Assign(Set(tp0)), Write(tp0, Some(pk), 5L), Commit(tp0)))
+    h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
+    h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
+
+    val manipulateOps = List[Op](
+      ManipulateGranularLock(
+        tp0,
+        pk,
+        Some(
+          PendingState(
+            Offset(5L),
+            // legacy lock written by an older version
             NonEmptyList.of(
               CopyOperation(h.bucket, tempPath, finalPath, "placeholder"),
               DeleteOperation(h.bucket, tempPath, "placeholder"),
@@ -418,20 +473,19 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
       LoadGranularLock(tp0, pk),// triggers loadGranularLock -> idempotent Copy + no-op Delete
     )
     h.run(manipulateOps)
-    // Final blob still present (idempotent Copy did not destroy it), temp still absent.
     h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
     h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
     h.persistedOffsetsForPk(tp0, Some(pk)) shouldBe Set(5L)
   }
 
-  // ── LC-2451 retry-replay completes [Copy, Delete] PendingState without crash ─────────────────
+  // ── LC-2451 retry-replay completes [Copy] PendingState without crash ─────────────────
   test(
-    "(LC-2451): retry on same task instance completes [Copy, Delete] PendingState after cleanUp; no duplication; preCommit advances",
+    "(LC-2451): retry on same task instance completes [Copy] PendingState after cleanUp; no duplication; preCommit advances",
   ) {
     // PR #307 invariant: WriterManager.cleanUp(tp) evicts the in-memory granular cache but
     // preserves seekedOffsets + topicPartitionToETags. The next put() call thus triggers
     // ensureGranularLock which re-reads the storage-side granular lock, detects PendingState,
-    // and replays [Copy, Delete] before processing the new batch.
+    // and replays [Copy] before processing the new batch.
 
     val pk        = "pk-lc2451"
     val tempPath  = h.predictTempPathFor(tp0, Some(pk), 30L)
@@ -441,14 +495,14 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
       Assign(Set(tp0)),
       Write(tp0, Some(pk), 30L),
       InjectFailMove(tempPath), // arm one-shot Copy failure
-      Commit(tp0),              // Upload succeeds; Copy fails → PendingState=[Copy,Delete] recorded
+      Commit(tp0),              // Upload succeeds; Copy fails → PendingState=[Copy] recorded
       // offsets moved to `uploading[(tp0, Some(pk))]` by flushOne
       // Simulate WriterManager.cleanUp(tp) after handleErrors: evict granular cache only.
       // seekedOffsets + topicPartitionToETags are preserved (LC-2451 invariant).
       EvictGranularLocks(tp0),
       // RecommitPending models exactly what WriterManager.recommitPending does in production:
       // re-runs the failed commitOne chain on the preserved staging data without re-buffering.
-      // ensureGranularLock detects PendingState=[Copy,Delete], replays them, then the new
+      // ensureGranularLock detects PendingState=[Copy], replays it, then the new
       // processPendingOperations chain completes successfully.
       RecommitPending(tp0),
       PreCommit(tp0, 100L),
@@ -457,7 +511,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
 
     // Final blob present (exactly once — the retry did not duplicate it).
     h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
-    // Temp blob cleaned up (Delete step ran in recovery).
+    // Temp blob cleaned up (Copy replayed).
     h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
     // Offset 30 persisted exactly once.
     h.persistedOffsetsForPk(tp0, Some(pk)) shouldBe Set(30L)
@@ -470,7 +524,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
   test(
     "rebalance while writer in Uploading — granular cache evicted, seekedOffsets/master-eTag retained, fresh open replays PendingState, no duplication, K advances",
   ) {
-    // 1. Drive a commit that leaves PendingState=[Copy, Delete] in the granular lock (Copy fails).
+    // 1. Drive a commit that leaves PendingState=[Copy] in the granular lock (Copy fails).
     val pk        = "pk-rebalance-uploading"
     val tempPath  = h.predictTempPathFor(tp0, Some(pk), 15L)
     val finalPath = h.expectedFinalPath(tp0, Some(pk), 15L)
@@ -478,7 +532,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     val phase1 = List[Op](
       Assign(Set(tp0)),
       Write(tp0, Some(pk), 15L),
-      InjectFailMove(tempPath), // Copy will fail; PendingState=[Copy, Delete] written to granular lock
+      InjectFailMove(tempPath), // Copy will fail; PendingState=[Copy] written to granular lock
       Commit(tp0),              // Upload succeeds → temp blob present; Copy fails → PendingState left in lock
     )
     h.run(phase1, expectCommitErrors = true)
@@ -498,14 +552,14 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
       Crash,                    // new IndexManagerV2 instance reads from storage on open
       LoadGranularLock(tp0, pk),// fresh open triggers getSeekedOffsetForPartitionKey
       // → loadGranularLock → resolveAndCacheGranularLock
-      // → PendingState=[Copy, Delete] replayed idempotently
+      // → PendingState=[Copy] replayed idempotently
     )
     h.run(phase2)
 
     // 4. Post-recovery assertions:
     //    - Final blob now present (Copy replayed: temp → final).
     h.storage.pathExists(h.bucket, finalPath).getOrElse(false) shouldBe true
-    //    - Temp blob cleaned up (Delete replayed).
+    //    - Temp blob cleaned up (Copy replayed).
     h.storage.pathExists(h.bucket, tempPath).getOrElse(true) shouldBe false
     //    - Offset 15 persisted exactly once (no duplication from the retry).
     h.persistedOffsetsForPk(tp0, Some(pk)) shouldBe Set(15L)
@@ -570,7 +624,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     "selective commit (PARTITIONBY): crash mid-cycle on pk-a leaves pk-b's earlier durable state intact; recovery completes pk-a; no duplication",
   ) {
     // pk-b commits cleanly first (records 70, 71). Then in a subsequent cycle, pk-a's
-    // commit fails mid-chain (Copy injected to fail). The durable state of pk-b must
+    // commit fails on the last-step Copy (Copy injected to fail). The durable state of pk-b must
     // survive untouched; on crash + recovery, pk-a's PendingState replays and completes.
     // Final state: every offset that was successfully committed by either pk lands at
     // exactly one final path; the failed-then-recovered pk-a record also lands once.
@@ -587,7 +641,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
       Commit(tp0),
       PreCommit(tp0, 1000L),
       // Now arm Copy failure for pk-a's next commit, then drive pk-a's commit. Copy fails
-      // mid-chain → PendingState=[Copy, Delete] left in pk-a's granular lock. pk-b is not
+      // on the last step → PendingState=[Copy] left in pk-a's granular lock. pk-b is not
       // touched (no fan-out), so pk-b's earlier durable state is unaffected.
       Write(tp0, Some(pkA), 80L),
       InjectFailMove(tempPathA),
@@ -742,12 +796,12 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
     h.ks(tp0).lastOption shouldBe Some(43L)
   }
 
-  // (d) mid-chain Copy failure returns FatalCloudSinkError (not NonFatal) and leaves no orphan after recovery
+  // (d) last-step Copy failure returns FatalCloudSinkError (not NonFatal) and leaves no orphan after recovery
   test("non-PARTITIONBY: Copy failure returns FatalCloudSinkError and no temp blob is orphaned after recovery") {
-    // The Copy phase is mid-chain (not an UploadOperation), so its failure escalates to
-    // FatalCloudSinkError rather than NonFatalCloudSinkError. The PendingState=[Copy, Delete]
+    // The Copy phase is the last step (not an UploadOperation), so its failure escalates to
+    // FatalCloudSinkError rather than NonFatalCloudSinkError. The PendingState=[Copy]
     // is recorded in the master lock BEFORE Copy runs, so on restart IndexManagerV2.open
-    // replays the chain, deletes the temp blob, and leaves no orphan.
+    // replays the Copy, which moves the temp blob, and leaves no orphan.
     val tempPath  = h.predictTempPathFor(tp0, None, 10L)
     val finalPath = h.expectedFinalPath(tp0, None, 10L)
     val ops = List[Op](
@@ -755,7 +809,7 @@ class ExactlyOnceScenarioTest extends AnyFunSuite with Matchers with BeforeAndAf
       Write(tp0, None, 10L),
       InjectFailMove(tempPath), // Copy will fail (one-shot); temp blob remains in storage
       Commit(tp0),              // expected FatalCloudSinkError (Copy failure is fatal)
-      Crash,                    // open() reads master lock PendingState, replays Copy+Delete
+      Crash,                    // open() reads master lock PendingState, replays the Copy
       PreCommit(tp0, 100L),     // drives master lock write after successful recovery
     )
     h.run(ops, expectCommitErrors = true)
@@ -801,7 +855,6 @@ object ExactlyOnceScenarioTest {
   final case class Rebalance(newAssignment: Set[TopicPartition]) extends Op
   case object Crash extends Op
   final case class InjectFailMove(tempPath: String) extends Op
-  final case class InjectFailDelete(tempPath: String) extends Op
   final case class InjectFailWrite(path: String) extends Op
   final case class InjectCorruptETag(path: String) extends Op
   final case class AgeBlobAt(path: String, lastModified: Instant) extends Op
@@ -1068,7 +1121,6 @@ object ExactlyOnceScenarioTest {
         bootTask()
 
       case InjectFailMove(path)    => val _ = storage.arm(FailMoveAt(bucket, path))
-      case InjectFailDelete(path)  => val _ = storage.arm(FailDeleteAt(bucket, path))
       case InjectFailWrite(path)   => val _ = storage.arm(FailWriteAt(bucket, path))
       case InjectCorruptETag(path) => val _ = storage.arm(CorruptETag(bucket, path))
       case AgeBlobAt(path, instant) =>
@@ -1127,7 +1179,6 @@ object ExactlyOnceScenarioTest {
       val pendingOps = NonEmptyList.of(
         UploadOperation(bucket, tempLocal, tempStoragePath),
         CopyOperation(bucket, tempStoragePath, finalPath, "placeholder"),
-        DeleteOperation(bucket, tempStoragePath, "placeholder"),
       )
       val pendingOffset = Offset(offsets.max)
 

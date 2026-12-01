@@ -670,8 +670,8 @@ class PendingOperationsProcessorsTest
   ) {
     // Copy is not a live-commit-cancellation signal, so escalateOnCancel (which only gates on
     // UploadOperation + NonExistingFileError) is irrelevant here either way. But a tail
-    // CopyOperation failure (reachable in CommitMode.Batch, whose chain is Copy-only, and on
-    // legacy-lock recovery) escalates to Fatal exactly like a mid-chain Copy failure: the
+    // CopyOperation failure (the normal last step of a granular [Upload, Copy] chain and of a
+    // Copy-only batch chain) escalates to Fatal exactly like a mid-chain Copy failure: the
     // data is already durable at .temp-upload/<uuid> and the lock's PendingState still
     // references it, so crash recovery can resume -- unlike a last-op Delete, which is
     // hygiene-only and stays NonFatal.
@@ -731,7 +731,7 @@ class PendingOperationsProcessorsTest
    *
    * When the commit policy fires on a time threshold before any records have been buffered
    * into the local staging file, the file is 0 bytes. The Upload operation should succeed
-   * (the connector does not gate on payload size), and the full [Upload, Copy, Delete] chain
+   * (the connector does not gate on payload size), and the chain
    * completes normally. `processPendingOperations` must not crash or return an error.
    */
   test(
@@ -814,7 +814,7 @@ class PendingOperationsProcessorsTest
   // ─── Stage E gap closure — final granular IndexUpdate fails after all storage ops succeed ────
 
   /**
-   * Stage E in the pipeline failure mosaic: Upload + Copy + Delete all succeed, but the
+   * Stage E in the pipeline failure mosaic, on a legacy [Upload, Copy, Delete] chain: Upload + Copy + Delete all succeed, but the
    * FINAL `fnIndexUpdate` (clear PendingState, advance committedOffset) returns Left.
    *
    * Pins the success branch in [[PendingOperationsProcessors.processOperations]] last-op
@@ -871,7 +871,7 @@ class PendingOperationsProcessorsTest
     // All three storage ops ran in order; only the final fnIndexUpdate (third arg = None) failed.
     val inOrderVerifier = Mockito.inOrder(storageInterface, fnIndexUpdate)
     inOrderVerifier.verify(storageInterface).uploadFile(any[UploadableFile], anyString(), anyString())
-    // First fnIndexUpdate after Upload: chain still has [Copy, Delete] pending.
+    // First fnIndexUpdate after Upload: legacy chain still has [Copy, Delete] pending.
     inOrderVerifier.verify(fnIndexUpdate).apply(eqTo(topicPartition), eqTo(Some(Offset(50))), any[Some[PendingState]])
     inOrderVerifier.verify(storageInterface).mvFile(anyString(),
                                                     anyString(),
@@ -885,6 +885,59 @@ class PendingOperationsProcessorsTest
     // FINAL fnIndexUpdate after Delete: clears PendingState (third arg = None) and advances offset to 100.
     // This is the one we forced to fail.
     inOrderVerifier.verify(fnIndexUpdate).apply(topicPartition, Some(Offset(100)), None)
+  }
+
+  /**
+   * The live granular chain is [Upload, Copy]: the Copy is the last step, so there is no Delete.
+   * Two index updates are made: W-pending after the Upload (the Copy carries the upload's eTag),
+   * then W-commit (the pending offset, no pending state).
+   */
+  test("[Upload, Copy] chain with escalateOnCancel=true makes two index updates and no deleteFile call") {
+    val pendingState = PendingState(
+      pendingOffset = Offset(100),
+      pendingOperations = NonEmptyList.of(
+        UploadOperation("bucket1", tempLocalFile, tempRemoteFile),
+        CopyOperation("bucket1", tempRemoteFile, "dest-final", "etag-placeholder"),
+      ),
+    )
+
+    when(storageInterface.uploadFile(any[UploadableFile], anyString(), anyString()))
+      .thenReturn(Right("etag-from-upload"))
+    when(storageInterface.mvFile(anyString(), anyString(), anyString(), anyString(), any[Option[String]]))
+      .thenReturn(Right(()))
+
+    val result = pendingOperationsProcessors.processPendingOperations(
+      topicPartition,
+      Some(Offset(50)),
+      pendingState,
+      fnIndexUpdate,
+      escalateOnCancel = true,
+    )
+
+    result shouldBe Right(Some(Offset(100)))
+
+    val inOrderVerifier = Mockito.inOrder(storageInterface, fnIndexUpdate)
+    inOrderVerifier.verify(storageInterface).uploadFile(any[UploadableFile], anyString(), anyString())
+    inOrderVerifier.verify(fnIndexUpdate).apply(
+      topicPartition,
+      Some(Offset(50)),
+      Some(
+        PendingState(
+          Offset(100),
+          NonEmptyList.of(CopyOperation("bucket1", tempRemoteFile, "dest-final", "etag-from-upload")),
+        ),
+      ),
+    )
+    inOrderVerifier.verify(storageInterface).mvFile(anyString(),
+                                                    anyString(),
+                                                    anyString(),
+                                                    anyString(),
+                                                    any[Option[String]],
+    )
+    inOrderVerifier.verify(fnIndexUpdate).apply(topicPartition, Some(Offset(100)), None)
+
+    verify(fnIndexUpdate, Mockito.times(2)).apply(any[TopicPartition], any[Option[Offset]], any[Option[PendingState]])
+    verify(storageInterface, Mockito.never()).deleteFile(anyString(), anyString(), any[String])
   }
 
   // ─── Gap 3 — transient Copy fails fast (no in-process retry, mirror of transient-Upload retry) ──
@@ -909,8 +962,8 @@ class PendingOperationsProcessorsTest
    * Why the dichotomy is intentional: an Upload failure leaves no cloud-side state from the
    * failed attempt, so a fresh in-process retry with a new `tempFileUuid` is safe. A Copy
    * failure mid-chain leaves the durable `.temp-upload/<uuid>` blob plus a granular lock
-   * with `PendingState=[Copy, Delete]`. Recovery is the existing crash + reopen replay
-   * (`ExactlyOnceScenarioTest` line 149) or LC-2451 in-place rollback (line 398), which
+   * with `PendingState=[Copy]` (or `[Copy, Delete]` in a legacy chain). Recovery is the existing crash + reopen replay
+   * (`ExactlyOnceScenarioTest` crash-after-upload scenario) or LC-2451 in-place rollback, which
    * reuses the existing temp blob — this avoids the orphaned-temp-blob accumulation an
    * in-process Copy retry loop would produce.
    */
@@ -951,7 +1004,7 @@ class PendingOperationsProcessorsTest
     )
     // No follow-on Delete (chain abandoned at Copy failure).
     verify(storageInterface, Mockito.never()).deleteFile(anyString(), anyString(), any[String])
-    // No fnIndexUpdate: granular lock retains PendingState=[Copy, Delete] for crash-recovery replay.
+    // No fnIndexUpdate: granular lock retains the legacy PendingState=[Copy, Delete] for crash-recovery replay.
     verifyNoInteractions(fnIndexUpdate)
   }
 

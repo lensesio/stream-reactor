@@ -278,7 +278,7 @@ class AwsS3StorageInterface(
     }
 
   /**
-   * Deletes by path; the token is not sent. The only caller is the commit chain's last step, which
+   * Deletes by path; the token is not sent. The only caller is the last step of a legacy commit chain, which
    * removes the chain's temp upload. That path carries a fresh UUID per commit attempt, so nothing
    * else ever writes it and a version check protects nothing. Some S3-compatible stores reject
    * `If-Match` on `DeleteObject` outright, which would leave the chain stuck on its delete step.
