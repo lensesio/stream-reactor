@@ -790,8 +790,10 @@ class IndexManagerV2(
         if (orphans.nonEmpty) {
           // Chunked: a single `deleteFiles` call with every orphan can exceed a provider's
           // batch-delete limit (S3 rejects >1000 keys), which would otherwise fail permanently
-          // for a high-cardinality partition. Each chunk is independent and idempotent, so a
-          // partial failure just leaves the failed chunk's temps for the next sweep. The chunk is
+          // for a high-cardinality partition. The S3 sink lowers `gcBatchSize` to that limit when
+          // batch delete is on, so a chunk is one `DeleteObjects` there. Each chunk is independent
+          // and idempotent, so a partial failure just leaves the failed chunk's temps for the next
+          // sweep. The chunk is
           // also the unit of the commit lock (LC-349): it bounds how long a commit can wait.
           var deleted = 0
           var failed  = 0
@@ -2525,7 +2527,8 @@ class IndexManagerV2(
    *  1. Poll all items from `gcQueue`, filtering out revoked partitions (no longer in
    *     `seekedOffsets`) and partitions this instance is fenced from.
    *  2. Group eligible items by bucket and chunk them. `.tmp` orphans go in chunks of
-   *     `gcBatchSize`. `.lock` items go in chunks of the smaller of `gcBatchSize` and the most objects
+   *     `gcBatchSize`; the S3 sink lowers `gcBatchSize` to the 1000-key `DeleteObjects` limit when
+   *     batch delete is on, so such a chunk is one `DeleteObjects` there. `.lock` items go in chunks of the smaller of `gcBatchSize` and the most objects
    *     the store sends as one conditional delete request (`conditionalDeleteMaxObjects`: 1000 on
    *     S3 with batch delete on, 100 on GCS, 1 on ADLS and on S3 with batch delete off), so every
    *     storage request is preceded by its own reclaim check.

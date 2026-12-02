@@ -65,8 +65,8 @@ trait IndexConfigKeys extends WithConnectorPrefix {
     s"Maximum number of paths the background garbage collection passes to one delete call. " +
       s"Lock file deletes are further capped at what the store sends as one request: 1000 on S3 with batch delete " +
       s"(the DeleteObjects limit), 100 on GCS (one HTTP batch request), and 1 on Azure and on S3 with separate deletes. " +
-      s"Temp-file deletes (lock temp orphans, batch temp sweeps) use this size uncapped; on S3 with batch delete keep " +
-      s"it at 1000 or less."
+      s"Temp-file deletes (lock temp orphans, batch temp sweeps) use this size; on S3 with batch delete a value " +
+      s"above 1000 is lowered to 1000, with a warning at startup."
   private val GC_BATCH_SIZE_DEFAULT = IndexManagerV2.DefaultGcBatchSize
 
   val GC_SWEEP_ENABLED = s"$connectorPrefix.indexes.gc.sweep.enabled"

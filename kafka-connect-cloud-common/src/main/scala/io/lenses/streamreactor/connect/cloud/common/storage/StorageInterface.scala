@@ -130,7 +130,13 @@ trait StorageInterface[SM <: FileMetadata] extends ResultProcessors {
 
   def writeStringToFile(bucket: String, path: String, data: UploadableString): Either[UploadError, Unit]
 
-  /** Deletes every path unconditionally. A path that does not exist is not an error. */
+  /**
+   * Deletes every path unconditionally. A path that does not exist is not an error. What a
+   * large call does is store-specific: S3 with batch delete sends one `DeleteObjects` of up to
+   * 1000 paths and refuses a larger call with a `Left` without sending it; GCS splits it into
+   * HTTP batch requests of up to 100; Azure and S3 with separate deletes send one request per
+   * path.
+   */
   def deleteFiles(bucket: String, files: Seq[String]): Either[FileDeleteError, Unit]
 
   /**
