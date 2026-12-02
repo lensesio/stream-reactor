@@ -251,6 +251,20 @@ class S3SinkConfigTest extends AnyFunSuite with Matchers with LazyLogging {
     gcBatchSizeOf(gcProps(exactlyOnce = false, gcBatchSize = Some(5000))) shouldBe ((None, Nil))
   }
 
+  test("the built config carries the delete mode the cap was decided on") {
+    def batchDeleteOf(props: Map[String, AnyRef]): Boolean =
+      S3SinkConfig.fromProps(connectorTaskId, props).toOption.get.batchDelete
+
+    batchDeleteOf(gcProps(exactlyOnce = true, gcBatchSize = Some(5000))) shouldBe true
+    batchDeleteOf(
+      gcProps(exactlyOnce = true, gcBatchSize = Some(5000), deleteMode = Some("SeparateDelete")),
+    ) shouldBe false
+  }
+
+  test("capGcBatchSize leaves no index options as none") {
+    S3SinkConfig.capGcBatchSize(None, batchDelete = true) shouldBe None
+  }
+
   test("capGcBatchSize changes only gcBatchSize") {
     val io = IndexOptions(maxIndexFiles = 7, indexesDirectoryName = ".idx", gcBatchSize = 5000, gcSweepMaxReads = 9)
 
