@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 package io.lenses.streamreactor.connect.aws.s3.sink.config
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.LoggerContext
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.typesafe.scalalogging.LazyLogging
 import io.lenses.streamreactor.common.config.base.RetryConfig
 import io.lenses.streamreactor.common.errors.NoopErrorPolicy
@@ -29,9 +33,13 @@ import io.lenses.streamreactor.connect.cloud.common.sink.config.PartitionDisplay
 import io.lenses.streamreactor.connect.cloud.common.sink.config.PartitionDisplay.Values
 import io.lenses.streamreactor.connect.cloud.common.sink.config.CloudSinkBucketOptions
 import io.lenses.streamreactor.connect.cloud.common.sink.config.PartitionDisplay
+import io.lenses.streamreactor.connect.cloud.common.sink.config.IndexOptions
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.prop.TableDrivenPropertyChecks._
+import org.slf4j.LoggerFactory
+
+import scala.jdk.CollectionConverters._
 
 class S3SinkConfigTest extends AnyFunSuite with Matchers with LazyLogging {
   private implicit val connectorTaskId:        ConnectorTaskId        = ConnectorTaskId("connector", 1, 0)
@@ -175,4 +183,77 @@ class S3SinkConfigTest extends AnyFunSuite with Matchers with LazyLogging {
     }
   }
 
+  // ---- gc.batch.size above the DeleteObjects limit ----------------------------------------
+
+  /** The WARN messages `S3SinkConfig` logs while `f` runs. */
+  private def warningsDuring[A](f: => A): (A, List[String]) = {
+    // Resolved through the logback context under `LoggerFactory`'s monitor: while another suite is
+    // still initialising SLF4J, `getLogger` hands out a substitute logger that would capture nothing.
+    val context =
+      classOf[LoggerFactory].synchronized(LoggerFactory.getILoggerFactory).asInstanceOf[LoggerContext]
+    val logger   = context.getLogger(S3SinkConfig.getClass.getName)
+    val appender = new ListAppender[ILoggingEvent]()
+    appender.start()
+    logger.addAppender(appender)
+    try {
+      val a = f
+      (a, appender.list.asScala.toList.filter(_.getLevel == Level.WARN).map(_.getFormattedMessage))
+    } finally {
+      val _ = logger.detachAppender(appender)
+    }
+  }
+
+  private def gcProps(
+    exactlyOnce: Boolean,
+    gcBatchSize: Option[Int],
+    deleteMode:  Option[String] = None,
+  ): Map[String, AnyRef] =
+    Map[String, AnyRef](
+      "connect.s3.kcql"                -> s"insert into mybucket:myprefix select * from TopicName STOREAS `JSON` PROPERTIES('${FlushCount.entryName}'=1)",
+      "connect.s3.exactly.once.enable" -> exactlyOnce.toString,
+    ) ++ gcBatchSize.map(v => "connect.s3.indexes.gc.batch.size" -> v.toString) ++
+      deleteMode.map(m => "connect.s3.delete.mode" -> m)
+
+  /** The `gc.batch.size` the built config carries, and the warnings logged while building it. */
+  private def gcBatchSizeOf(props: Map[String, AnyRef]): (Option[Int], List[String]) = {
+    val (config, warnings) = warningsDuring(S3SinkConfig.fromProps(connectorTaskId, props))
+    config.isRight shouldBe true
+    (config.toOption.get.indexOptions.map(_.gcBatchSize), warnings)
+  }
+
+  test("batch delete lowers gc.batch.size 5000 to 1000 and warns once, naming the key and both values") {
+    val (size, warnings) = gcBatchSizeOf(gcProps(exactlyOnce = true, gcBatchSize = Some(5000)))
+
+    size shouldBe Some(1000)
+    warnings should have size 1
+    warnings.head should (include("connect.s3.indexes.gc.batch.size") and include("5000") and include("1000"))
+  }
+
+  test("batch delete lowers gc.batch.size 1001 to 1000") {
+    gcBatchSizeOf(gcProps(exactlyOnce = true, gcBatchSize = Some(1001)))._1 shouldBe Some(1000)
+  }
+
+  test("batch delete keeps gc.batch.size 1000, with no warning") {
+    gcBatchSizeOf(gcProps(exactlyOnce = true, gcBatchSize = Some(1000))) shouldBe ((Some(1000), Nil))
+  }
+
+  test("batch delete keeps gc.batch.size 999") {
+    gcBatchSizeOf(gcProps(exactlyOnce = true, gcBatchSize = Some(999)))._1 shouldBe Some(999)
+  }
+
+  test("separate delete keeps gc.batch.size 5000, with no warning") {
+    gcBatchSizeOf(
+      gcProps(exactlyOnce = true, gcBatchSize = Some(5000), deleteMode = Some("SeparateDelete")),
+    ) shouldBe ((Some(5000), Nil))
+  }
+
+  test("with exactly-once off, gc.batch.size 5000 builds a config with no index options and no warning") {
+    gcBatchSizeOf(gcProps(exactlyOnce = false, gcBatchSize = Some(5000))) shouldBe ((None, Nil))
+  }
+
+  test("capGcBatchSize changes only gcBatchSize") {
+    val io = IndexOptions(maxIndexFiles = 7, indexesDirectoryName = ".idx", gcBatchSize = 5000, gcSweepMaxReads = 9)
+
+    S3SinkConfig.capGcBatchSize(Some(io), batchDelete = true) shouldBe Some(io.copy(gcBatchSize = 1000))
+  }
 }

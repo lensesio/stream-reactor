@@ -15,10 +15,13 @@
  */
 package io.lenses.streamreactor.connect.aws.s3.sink.config
 
+import com.typesafe.scalalogging.LazyLogging
 import io.lenses.streamreactor.common.config.base.RetryConfig
 import io.lenses.streamreactor.common.errors.ErrorPolicy
+import io.lenses.streamreactor.connect.aws.s3.config.DeleteModeOptions
 import io.lenses.streamreactor.connect.aws.s3.config.S3ConfigSettings.LOG_METRICS_CONFIG
 import io.lenses.streamreactor.connect.aws.s3.config.S3ConnectionConfig
+import io.lenses.streamreactor.connect.aws.s3.storage.AwsS3StorageInterface
 import io.lenses.streamreactor.connect.cloud.common.config.ConnectorTaskId
 import io.lenses.streamreactor.connect.cloud.common.config.traits.CloudSinkConfig
 import io.lenses.streamreactor.connect.cloud.common.config.traits.PropsToConfigConverter
@@ -31,7 +34,7 @@ import io.lenses.streamreactor.connect.cloud.common.sink.config.IndexOptions
 
 import scala.util.Try
 
-object S3SinkConfig extends PropsToConfigConverter[S3SinkConfig] {
+object S3SinkConfig extends PropsToConfigConverter[S3SinkConfig] with LazyLogging {
 
   override def fromProps(
     connectorTaskId: ConnectorTaskId,
@@ -45,6 +48,26 @@ object S3SinkConfig extends PropsToConfigConverter[S3SinkConfig] {
       s3SinkConfig <- S3SinkConfig.apply(connectorTaskId, conf)
     } yield s3SinkConfig
 
+  /**
+   * With batch delete, temp-file deletes go out as one `DeleteObjects` per `gc.batch.size` chunk, and S3
+   * refuses more than [[AwsS3StorageInterface.DeleteObjectsMaxKeys]] keys in one. A larger value is lowered
+   * to that limit, with a warning, so a connector already running with one still starts.
+   */
+  private[config] def capGcBatchSize(indexOptions: Option[IndexOptions], batchDelete: Boolean): Option[IndexOptions] =
+    indexOptions.map { io =>
+      val limit = AwsS3StorageInterface.DeleteObjectsMaxKeys
+      if (!batchDelete || io.gcBatchSize <= limit) io
+      else {
+        logger.warn(
+          s"${S3SinkConfigDef.GC_BATCH_SIZE}=${io.gcBatchSize} is above the $limit keys S3 accepts in one " +
+            s"DeleteObjects request, which ${S3SinkConfigDef.DELETE_MODE}=${DeleteModeOptions.BatchDelete.entryName} " +
+            s"uses for temp-file deletes. Using $limit. Set it to $limit or less, or set " +
+            s"${S3SinkConfigDef.DELETE_MODE}=${DeleteModeOptions.SeparateDelete.entryName}, to remove this warning.",
+        )
+        io.copy(gcBatchSize = limit)
+      }
+    }
+
   private def apply(
     connectorTaskId:    ConnectorTaskId,
     s3ConfigDefBuilder: S3SinkConfigDefBuilder,
@@ -54,7 +77,8 @@ object S3SinkConfig extends PropsToConfigConverter[S3SinkConfig] {
   ): Either[Throwable, S3SinkConfig] =
     for {
       sinkBucketOptions              <- CloudSinkBucketOptions(connectorTaskId, s3ConfigDefBuilder)
-      indexOptions                    = s3ConfigDefBuilder.getIndexSettings
+      batchDeleteOn                   = s3ConfigDefBuilder.batchDelete()
+      indexOptions                    = capGcBatchSize(s3ConfigDefBuilder.getIndexSettings, batchDeleteOn)
       logMetrics                      = s3ConfigDefBuilder.getBoolean(LOG_METRICS_CONFIG)
       schemaChangeDetector            = s3ConfigDefBuilder.schemaChangeDetector()
       latestSchemaOptimizationEnabled = s3ConfigDefBuilder.getEnableLatestSchemaOptimization()
@@ -63,7 +87,7 @@ object S3SinkConfig extends PropsToConfigConverter[S3SinkConfig] {
       sinkBucketOptions,
       indexOptions,
       s3ConfigDefBuilder.getCompressionCodec(),
-      s3ConfigDefBuilder.batchDelete(),
+      batchDeleteOn,
       errorPolicy                 = s3ConfigDefBuilder.getErrorPolicyOrDefault,
       connectorRetryConfig        = s3ConfigDefBuilder.getRetryConfig,
       commitRetryConfig           = s3ConfigDefBuilder.getCommitRetryConfig,
