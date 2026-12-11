@@ -275,15 +275,13 @@ object ToAvroDataConverter {
         val fieldName   = activeField.name()
         val fieldSchema = activeField.schema()
 
-        // Find the matching Avro schema in the union by name. A decimal branch the name match
-        // misses (convertSchema renames decimal-on-fixed members) is then matched by logical type.
-        val matchingAvroSchema = targetUnionSchema.getTypes.asScala.find { avroType =>
-          // Match by name for named types (records, enums, fixed)
-          Option(avroType.getFullName).contains(fieldName) ||
-          Option(avroType.getName).contains(fieldName) ||
-          // For primitives like "string", match by name directly
-          (avroType.getType.getName.toLowerCase == fieldName.toLowerCase)
+        // Find the matching Avro schema in the union by exact name, then a decimal branch by logical
+        // type (convertSchema renames decimal-on-fixed members), then by type name ("string" etc.).
+        val unionTypes = targetUnionSchema.getTypes.asScala
+        val matchingAvroSchema = unionTypes.find { avroType =>
+          Option(avroType.getFullName).contains(fieldName) || Option(avroType.getName).contains(fieldName)
         }.orElse(findDecimalMember(fieldSchema, targetUnionSchema))
+          .orElse(unionTypes.find(_.getType.getName.equalsIgnoreCase(fieldName)))
 
         matchingAvroSchema match {
           case Some(avroSchema) =>

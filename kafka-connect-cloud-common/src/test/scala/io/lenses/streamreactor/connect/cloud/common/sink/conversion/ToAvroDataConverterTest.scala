@@ -371,6 +371,30 @@ class ToAvroDataConverterTest extends AnyFunSuiteLike with Matchers {
     )
   }
 
+  test("decimal union branch named like a primitive type should not go to that primitive member") {
+    val avroSchema = new Schema.Parser().parse(
+      """{"type": "record", "name": "TestRecord", "namespace": "test", "fields": [
+        |  {"name": "amount", "type": ["null", {"type": "fixed", "name": "String", "size": 8,
+        |    "logicalType": "decimal", "precision": 10, "scale": 2}, "string"], "default": null}
+        |]}""".stripMargin,
+    )
+    val connectSchema = new AvroData(100).toConnectSchema(avroSchema)
+    val writerSchema  = ToAvroDataConverter.convertSchema(connectSchema)
+    val unionSchema   = connectSchema.field("amount").schema()
+    val amount        = new java.math.BigDecimal("12.34")
+
+    val struct = new Struct(connectSchema).put("amount", new Struct(unionSchema).put("String", amount))
+    val record = ToAvroDataConverter
+      .convertToGenericRecordWithSchema(StructSinkData(struct), writerSchema)
+      .asInstanceOf[GenericRecord]
+
+    val fixedSchema =
+      writerSchema.getField("amount").schema().getTypes.asScala.find(_.getType == Schema.Type.FIXED).get
+    record.get("amount") should be(
+      new Conversions.DecimalConversion().toFixed(amount, fixedSchema, fixedSchema.getLogicalType),
+    )
+  }
+
   private def writeAvro(schema: Schema, record: GenericRecord): Unit =
     new GenericDatumWriter[Any](schema).write(record,
                                               EncoderFactory.get().binaryEncoder(new ByteArrayOutputStream(), null),
