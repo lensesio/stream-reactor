@@ -18,13 +18,19 @@ package io.lenses.streamreactor.connect.cloud.common.sink.conversion
 import io.confluent.connect.avro.AvroData
 import io.lenses.streamreactor.connect.cloud.common.sink.conversion.TimeUtils.dateWithTimeFieldsOnly
 import io.lenses.streamreactor.connect.cloud.common.sink.conversion.TimeUtils.daysSinceEpoch
+import org.apache.avro.Conversions
 import org.apache.avro.Schema
+import org.apache.avro.generic.GenericDatumWriter
+import org.apache.avro.generic.GenericFixed
 import org.apache.avro.generic.GenericRecord
+import org.apache.avro.io.EncoderFactory
 import org.apache.kafka.connect.data.SchemaBuilder
 import org.apache.kafka.connect.data.Struct
 import org.scalatest.funsuite.AnyFunSuiteLike
 import org.scalatest.matchers.should.Matchers
 
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Date
@@ -236,6 +242,58 @@ class ToAvroDataConverterTest extends AnyFunSuiteLike with Matchers {
     record.get("attempts") shouldBe a[java.lang.Integer]
     record.get("attempts") should be(6)
   }
+
+  test("nullable Avro FIXED should be converted to GenericFixed") {
+    val avroSchema = new Schema.Parser().parse(
+      """{"type": "record", "name": "TestRecord", "namespace": "test", "fields": [
+        |  {"name": "id", "type": ["null", {"type": "fixed", "name": "Bytes16", "size": 16}], "default": null}
+        |]}""".stripMargin,
+    )
+    val connectSchema = new AvroData(100).toConnectSchema(avroSchema)
+    val writerSchema  = ToAvroDataConverter.convertSchema(connectSchema)
+    val bytes         = Array.tabulate[Byte](16)(_.toByte)
+
+    Seq[Any](bytes, ByteBuffer.wrap(bytes)).foreach { value =>
+      withClue(value.getClass.getSimpleName) {
+        val struct = new Struct(connectSchema).put("id", value)
+        val record = ToAvroDataConverter
+          .convertToGenericRecordWithSchema(StructSinkData(struct), writerSchema)
+          .asInstanceOf[GenericRecord]
+
+        record.get("id") shouldBe a[GenericFixed]
+        record.get("id").asInstanceOf[GenericFixed].bytes() shouldBe bytes
+        noException should be thrownBy writeAvro(writerSchema, record)
+      }
+    }
+  }
+
+  test("nullable Avro decimal on FIXED should be converted to GenericFixed") {
+    val avroSchema = new Schema.Parser().parse(
+      """{"type": "record", "name": "TestRecord", "namespace": "test", "fields": [
+        |  {"name": "amount", "type": ["null", {"type": "fixed", "name": "Amount", "size": 8,
+        |    "logicalType": "decimal", "precision": 10, "scale": 2}], "default": null}
+        |]}""".stripMargin,
+    )
+    val connectSchema = new AvroData(100).toConnectSchema(avroSchema)
+    val writerSchema  = ToAvroDataConverter.convertSchema(connectSchema)
+    val amount        = new java.math.BigDecimal("-12.34")
+
+    val struct = new Struct(connectSchema).put("amount", amount)
+    val record = ToAvroDataConverter
+      .convertToGenericRecordWithSchema(StructSinkData(struct), writerSchema)
+      .asInstanceOf[GenericRecord]
+
+    val fixedSchema = writerSchema.getField("amount").schema().getTypes.get(1)
+    record.get("amount") should be(
+      new Conversions.DecimalConversion().toFixed(amount, fixedSchema, fixedSchema.getLogicalType),
+    )
+    noException should be thrownBy writeAvro(writerSchema, record)
+  }
+
+  private def writeAvro(schema: Schema, record: GenericRecord): Unit =
+    new GenericDatumWriter[Any](schema).write(record,
+                                              EncoderFactory.get().binaryEncoder(new ByteArrayOutputStream(), null),
+    )
 
   test("union fallback should match Connect INT64 to Avro LONG") {
     val avroSchemaJson =

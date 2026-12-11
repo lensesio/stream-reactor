@@ -16,6 +16,7 @@
 package io.lenses.streamreactor.connect.cloud.common.sink.conversion
 
 import io.lenses.streamreactor.connect.avro.AvroDataFactory
+import org.apache.avro.Conversions
 import org.apache.avro.Schema
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.data.{ Schema => ConnectSchema }
@@ -38,6 +39,8 @@ import scala.jdk.CollectionConverters.SeqHasAsJava
 object ToAvroDataConverter {
 
   private val avroDataConverter = AvroDataFactory.create(100)
+
+  private val decimalConversion = new Conversions.DecimalConversion()
 
   /** Schema name used by Confluent's AvroConverter for union types */
   private val ConfluentAvroUnionSchemaName = "io.confluent.connect.avro.Union"
@@ -161,6 +164,8 @@ object ToAvroDataConverter {
           }
         case Some("decimal") =>
           value match {
+            case bd: java.math.BigDecimal if targetSchema.getType == Schema.Type.FIXED =>
+              decimalConversion.toFixed(bd, targetSchema, targetSchema.getLogicalType)
             case bd: java.math.BigDecimal =>
               ByteBuffer.wrap(bd.unscaledValue().toByteArray)
             case other => other
@@ -215,6 +220,15 @@ object ToAvroDataConverter {
         value match {
           case bytes: Array[Byte] => ByteBuffer.wrap(bytes)
           case bb:    ByteBuffer  => bb
+          case other => other
+        }
+      case Schema.Type.FIXED =>
+        value match {
+          case bytes: Array[Byte] => new GenericData.Fixed(targetSchema, bytes)
+          case bb:    ByteBuffer =>
+            val bytes = new Array[Byte](bb.remaining())
+            bb.duplicate().get(bytes) // leave the caller's buffer position alone
+            new GenericData.Fixed(targetSchema, bytes)
           case other => other
         }
       case Schema.Type.ENUM =>
