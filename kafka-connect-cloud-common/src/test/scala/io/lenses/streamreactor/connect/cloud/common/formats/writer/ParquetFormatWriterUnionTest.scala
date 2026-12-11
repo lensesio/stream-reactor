@@ -61,15 +61,17 @@ class ParquetFormatWriterUnionTest extends AnyFlatSpec with Matchers with Either
     val writer = new ParquetFormatWriter(
       new BuildLocalOutputStream(new BufferedOutputStream(new FileOutputStream(file)), topic.withPartition(0)),
     )
-    writer.write(
+    val written = writer.write(
       MessageDetail(NullSinkData(None), StructSinkData(struct), Map.empty, None, topic, 0, Offset(0)),
-    ) shouldBe Right(())
+    )
     writer.complete() shouldBe Right(())
+    written shouldBe Right(())
 
-    val reader      = ParquetStreamReader(file.length(), () => Right(new FileInputStream(file))).value
-    val readUnion   = reader.next().value().asInstanceOf[Struct].getStruct("amount")
+    val reader = ParquetStreamReader(file.length(), () => Right(new FileInputStream(file))).value
+    val readUnion =
+      try reader.next().value().asInstanceOf[Struct].getStruct("amount")
+      finally reader.close()
     val activeField = readUnion.schema().fields().asScala.find(f => readUnion.get(f) != null).value
-    reader.close()
 
     activeField.schema().name() shouldBe Decimal.LOGICAL_NAME
     readUnion.get(activeField) shouldBe amount

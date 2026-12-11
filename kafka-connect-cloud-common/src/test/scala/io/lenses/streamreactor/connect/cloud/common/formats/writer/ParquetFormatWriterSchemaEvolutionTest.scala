@@ -15,7 +15,9 @@
  */
 package io.lenses.streamreactor.connect.cloud.common.formats.writer
 
+import io.confluent.connect.avro.AvroData
 import io.lenses.streamreactor.connect.avro.AvroDataFactory
+import io.lenses.streamreactor.connect.cloud.common.formats.reader.ParquetStreamReader
 import io.lenses.streamreactor.connect.cloud.common.model.CompressionCodec
 import io.lenses.streamreactor.connect.cloud.common.model.CompressionCodecName.UNCOMPRESSED
 import io.lenses.streamreactor.connect.cloud.common.model.Offset
@@ -25,9 +27,13 @@ import io.lenses.streamreactor.connect.cloud.common.sink.conversion.NullSinkData
 import io.lenses.streamreactor.connect.cloud.common.sink.conversion.StructSinkData
 import io.lenses.streamreactor.connect.cloud.common.sink.optimization.AttachLatestSchemaOptimizer
 import io.lenses.streamreactor.connect.cloud.common.stream.BuildLocalOutputStream
+import org.apache.avro.Conversions
 import org.apache.avro.Schema.Parser
+import org.apache.avro.generic.GenericData
 import org.apache.kafka.common.record.TimestampType
+import org.apache.kafka.connect.data.Decimal
 import org.apache.kafka.connect.data.Schema
+import org.apache.kafka.connect.data.SchemaAndValue
 import org.apache.kafka.connect.data.SchemaBuilder
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.sink.SinkRecord
@@ -37,6 +43,7 @@ import org.scalatest.matchers.should.Matchers
 
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import scala.jdk.CollectionConverters._
 
@@ -507,5 +514,79 @@ class ParquetFormatWriterSchemaEvolutionTest extends AnyFlatSpec with Matchers w
     }
 
     parquetFormatWriter.complete() shouldBe Right(())
+  }
+
+  /**
+   * v1 has a plain decimal on fixed; v2 makes it one branch of a multi-branch union. The AvroConverter
+   * rejects a v2 record holding a decimal there, but accepts one holding null, so v2 becomes the latest
+   * schema and the optimizer promotes v1 decimals into the union itself.
+   */
+  "ParquetFormatWriter" should "store a decimal the optimizer promoted into a multi-branch union as a decimal" in {
+    val tempFile  = createTempFile()
+    val optimizer = new AttachLatestSchemaOptimizer()
+    val avroData  = new AvroData(100)
+
+    val decimalOnFixed =
+      """{"type": "fixed", "name": "Amount", "size": 8, "logicalType": "decimal", "precision": 10, "scale": 2}"""
+    val avroV1 = new Parser().parse(
+      s"""{"type": "record", "name": "TestRecord", "fields": [{"name": "amount", "type": $decimalOnFixed}]}""",
+    )
+    val avroV2 = new Parser().parse(
+      s"""{"type": "record", "name": "TestRecord", "fields": [
+         |  {"name": "amount", "type": ["null", $decimalOnFixed, "string"], "default": null}]}""".stripMargin,
+    )
+    val amount       = new java.math.BigDecimal("12.34")
+    val amountSchema = avroV1.getField("amount").schema()
+    val recordV1     = new GenericData.Record(avroV1)
+    recordV1.put("amount",
+                 new Conversions.DecimalConversion().toFixed(amount, amountSchema, amountSchema.getLogicalType),
+    )
+
+    // Both go through Confluent's AvroData, as the AvroConverter does
+    val v2 = avroData.toConnectData(avroV2, new GenericData.Record(avroV2), 2)
+    val v1 = avroData.toConnectData(avroV1, recordV1, 1)
+
+    def sinkRecord(value: SchemaAndValue, offset: Long) =
+      new SinkRecord("testTopic",
+                     0,
+                     null,
+                     null,
+                     value.schema(),
+                     value.value(),
+                     offset,
+                     0L,
+                     TimestampType.CREATE_TIME,
+                     null,
+      )
+    val records = optimizer.update(List(sinkRecord(v2, 0L))) ++ optimizer.update(List(sinkRecord(v1, 1L)))
+    records.last.valueSchema().version() shouldBe 2
+
+    val parquetFormatWriter =
+      new ParquetFormatWriter(new BuildLocalOutputStream(toBufferedOutputStream(tempFile), topicPartition))
+    val writeResults = records.map { record =>
+      parquetFormatWriter.write(
+        MessageDetail(
+          NullSinkData(None),
+          StructSinkData(record.value().asInstanceOf[Struct]),
+          Map.empty,
+          None,
+          topic,
+          1,
+          Offset(record.kafkaOffset()),
+        ),
+      )
+    }
+    parquetFormatWriter.complete() shouldBe Right(())
+    writeResults shouldBe List(Right(()), Right(()))
+
+    val reader = ParquetStreamReader(tempFile.length(), () => Right(new FileInputStream(tempFile))).value
+    val promoted =
+      try {
+        reader.next()
+        reader.next().value().asInstanceOf[Struct].getStruct("amount")
+      } finally reader.close()
+    val activeField = promoted.schema().fields().asScala.find(f => promoted.get(f) != null).get
+    activeField.schema().name() shouldBe Decimal.LOGICAL_NAME
+    promoted.get(activeField) shouldBe amount
   }
 }

@@ -17,6 +17,7 @@ package io.lenses.streamreactor.connect.cloud.common.sink.conversion
 
 import io.lenses.streamreactor.connect.avro.AvroDataFactory
 import org.apache.avro.Conversions
+import org.apache.avro.LogicalTypes
 import org.apache.avro.Schema
 import org.apache.kafka.connect.data.Decimal
 import org.apache.kafka.connect.data.Struct
@@ -274,18 +275,15 @@ object ToAvroDataConverter {
         val fieldName   = activeField.name()
         val fieldSchema = activeField.schema()
 
-        // Find the matching Avro schema in the union. A decimal branch is matched by logical
-        // type, since convertSchema renames a decimal-on-fixed member and the name match misses it.
-        // Other branches are matched by name or type.
-        val matchingAvroSchema = findDecimalMember(fieldSchema, targetUnionSchema).orElse {
-          targetUnionSchema.getTypes.asScala.find { avroType =>
-            // Match by name for named types (records, enums, fixed)
-            Option(avroType.getFullName).contains(fieldName) ||
-            Option(avroType.getName).contains(fieldName) ||
-            // For primitives like "string", match by name directly
-            (avroType.getType.getName.toLowerCase == fieldName.toLowerCase)
-          }
-        }
+        // Find the matching Avro schema in the union by name. A decimal branch the name match
+        // misses (convertSchema renames decimal-on-fixed members) is then matched by logical type.
+        val matchingAvroSchema = targetUnionSchema.getTypes.asScala.find { avroType =>
+          // Match by name for named types (records, enums, fixed)
+          Option(avroType.getFullName).contains(fieldName) ||
+          Option(avroType.getName).contains(fieldName) ||
+          // For primitives like "string", match by name directly
+          (avroType.getType.getName.toLowerCase == fieldName.toLowerCase)
+        }.orElse(findDecimalMember(fieldSchema, targetUnionSchema))
 
         matchingAvroSchema match {
           case Some(avroSchema) =>
@@ -321,7 +319,7 @@ object ToAvroDataConverter {
       val fixedSize =
         Option(branchSchema.parameters()).flatMap(p => Option(p.get(ConnectFixedSizeParam))).map(_.toInt)
       unionSchema.getTypes.asScala.find { member =>
-        Option(member.getLogicalType).exists(_.getName == "decimal") && (fixedSize match {
+        member.getLogicalType.isInstanceOf[LogicalTypes.Decimal] && (fixedSize match {
           case Some(size) => member.getType == Schema.Type.FIXED && member.getFixedSize == size
           case None       => member.getType == Schema.Type.BYTES
         })
