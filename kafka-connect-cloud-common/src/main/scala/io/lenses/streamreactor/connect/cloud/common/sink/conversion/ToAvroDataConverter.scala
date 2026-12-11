@@ -18,6 +18,7 @@ package io.lenses.streamreactor.connect.cloud.common.sink.conversion
 import io.lenses.streamreactor.connect.avro.AvroDataFactory
 import org.apache.avro.Conversions
 import org.apache.avro.Schema
+import org.apache.kafka.connect.data.Decimal
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.data.{ Schema => ConnectSchema }
 
@@ -44,6 +45,9 @@ object ToAvroDataConverter {
 
   /** Schema name used by Confluent's AvroConverter for union types */
   private val ConfluentAvroUnionSchemaName = "io.confluent.connect.avro.Union"
+
+  /** Connect schema parameter where Confluent's AvroData keeps the size of an Avro `fixed` */
+  private val ConnectFixedSizeParam = "connect.fixed.size"
 
   /**
    * Mapping from Kafka Connect Schema.Type to Avro Schema.Type.
@@ -270,13 +274,17 @@ object ToAvroDataConverter {
         val fieldName   = activeField.name()
         val fieldSchema = activeField.schema()
 
-        // Find the matching Avro schema in the union by name or type
-        val matchingAvroSchema = targetUnionSchema.getTypes.asScala.find { avroType =>
-          // Match by name for named types (records, enums, fixed)
-          Option(avroType.getFullName).contains(fieldName) ||
-          Option(avroType.getName).contains(fieldName) ||
-          // For primitives like "string", match by name directly
-          (avroType.getType.getName.toLowerCase == fieldName.toLowerCase)
+        // Find the matching Avro schema in the union. A decimal branch is matched by logical
+        // type, since convertSchema renames a decimal-on-fixed member and the name match misses it.
+        // Other branches are matched by name or type.
+        val matchingAvroSchema = findDecimalMember(fieldSchema, targetUnionSchema).orElse {
+          targetUnionSchema.getTypes.asScala.find { avroType =>
+            // Match by name for named types (records, enums, fixed)
+            Option(avroType.getFullName).contains(fieldName) ||
+            Option(avroType.getName).contains(fieldName) ||
+            // For primitives like "string", match by name directly
+            (avroType.getType.getName.toLowerCase == fieldName.toLowerCase)
+          }
         }
 
         matchingAvroSchema match {
@@ -300,6 +308,25 @@ object ToAvroDataConverter {
         null
     }
   }
+
+  /**
+   * For a Connect Decimal branch, finds the union member that holds a decimal of the same
+   * physical shape: a `fixed` of the size Confluent recorded in `connect.fixed.size`, or
+   * `bytes` when that parameter is absent. An Avro union has at most one `bytes` member,
+   * and convertSchema gives every decimal-on-fixed the same name, so at most one member matches.
+   */
+  private def findDecimalMember(branchSchema: ConnectSchema, unionSchema: Schema): Option[Schema] =
+    if (!Option(branchSchema.name()).contains(Decimal.LOGICAL_NAME)) None
+    else {
+      val fixedSize =
+        Option(branchSchema.parameters()).flatMap(p => Option(p.get(ConnectFixedSizeParam))).map(_.toInt)
+      unionSchema.getTypes.asScala.find { member =>
+        Option(member.getLogicalType).exists(_.getName == "decimal") && (fixedSize match {
+          case Some(size) => member.getType == Schema.Type.FIXED && member.getFixedSize == size
+          case None       => member.getType == Schema.Type.BYTES
+        })
+      }
+    }
 
   private def convertDateToDaysFromEpoch[A <: Any](value: Date) =
     ChronoUnit.DAYS.between(LocalDate.ofEpochDay(0), LocalDate.ofInstant(value.toInstant, ZoneId.systemDefault()))
