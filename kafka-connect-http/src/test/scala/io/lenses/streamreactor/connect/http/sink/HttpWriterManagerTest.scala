@@ -180,10 +180,11 @@ class HttpWriterManagerTest extends AnyFunSuiteLike with Matchers with EitherVal
       deferred <- Deferred[IO, Either[Throwable, Unit]]
       // The send never completes on its own: it is only ever unblocked by the cancellation that
       // `HttpWriterManager.startConsumer`'s `IO.race(consumer, deferred.get)` delivers once
-      // `deferred` is completed, mirroring the real shutdown path exactly.
+      // `deferred` is completed, mirroring the real shutdown path exactly. `onCancel` wraps the whole
+      // send so it is in place before `entered` lets the test cancel it.
       _ <- IO {
         when(sender.sendHttpRequest(any[ProcessedTemplate])).thenReturn(
-          entered.complete(()) *> IO.never[Either[HttpResponseFailure, HttpResponseSuccess]]
+          (entered.complete(()) *> IO.never[Either[HttpResponseFailure, HttpResponseSuccess]])
             .onCancel(IO(log.add("consumerCancelled")).void),
         )
       }
