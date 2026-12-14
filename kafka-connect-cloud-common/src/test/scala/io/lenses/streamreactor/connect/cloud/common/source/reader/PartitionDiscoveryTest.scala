@@ -81,6 +81,14 @@ class PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with MockitoS
         }
     }
 
+    val expected = List(
+      PartitionSearcherResponse(
+        CloudLocation("bucket", None),
+        Set("prefix1/", "prefix2/"),
+        Set("prefix1/", "prefix2/"),
+        None,
+      ),
+    )
     val io = for {
       cancelledRef <- Ref[IO].of(false)
       readerRef    <- Ref[IO].of(Option.empty[ResultReader])
@@ -105,7 +113,7 @@ class PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with MockitoS
         state,
         cancelledRef,
       ).start
-      _              <- IO.sleep(1000.millis)
+      _              <- AwaitDiscovery.until(state)(_.partitionResponses == expected)
       _              <- cancelledRef.set(true)
       _              <- fiber.join
       readerMgrState <- state.get
@@ -113,16 +121,7 @@ class PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with MockitoS
     } yield readerMgrState -> callsMade
 
     val (state, callsMade) = io.unsafeRunSync()
-    assert(
-      state.partitionResponses == List(
-        PartitionSearcherResponse(
-          CloudLocation("bucket", None),
-          Set("prefix1/", "prefix2/"),
-          Set("prefix1/", "prefix2/"),
-          None,
-        ),
-      ),
-    )
+    assert(state.partitionResponses == expected)
     // The first search always raises, so anything less than two calls means the loop never resumed.
     callsMade should be >= 2
   }

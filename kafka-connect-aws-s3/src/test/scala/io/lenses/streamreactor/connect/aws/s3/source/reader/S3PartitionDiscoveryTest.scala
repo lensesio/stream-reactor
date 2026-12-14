@@ -33,6 +33,7 @@ import io.lenses.streamreactor.connect.cloud.common.source.config.PostProcessAct
 import io.lenses.streamreactor.connect.cloud.common.source.distribution.CloudPartitionSearcher
 import io.lenses.streamreactor.connect.cloud.common.source.distribution.PartitionSearcherResponse
 import io.lenses.streamreactor.connect.cloud.common.source.files.SourceFileQueue
+import io.lenses.streamreactor.connect.cloud.common.source.reader.AwaitDiscovery
 import io.lenses.streamreactor.connect.cloud.common.source.reader.PartitionDiscovery
 import io.lenses.streamreactor.connect.cloud.common.source.reader.ReaderManager
 import io.lenses.streamreactor.connect.cloud.common.source.reader.ReaderManagerState
@@ -73,6 +74,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
       interval           = 100.millis,
       wildcardExcludes   = ExcludeIndexes,
     )
+    val expected = List(
+      PartitionSearcherResponse(
+        CloudLocation("bucket", None),
+        Set("prefix1/", "prefix2/"),
+        Set.empty,
+        None,
+      ),
+    )
     val io = for {
       cancelledRef <- Ref[IO].of(false)
       readerRef    <- Ref[IO].of(Option.empty[ResultReader])
@@ -106,23 +115,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
         state,
         cancelledRef,
       ).start
-      _              <- IO.sleep(1000.millis)
+      _              <- AwaitDiscovery.until(state)(_.partitionResponses == expected)
       _              <- cancelledRef.set(true)
       _              <- fiber.join
       readerMgrState <- state.get
     } yield readerMgrState
 
     val state = io.unsafeRunSync()
-    assert(
-      state.partitionResponses == List(
-        PartitionSearcherResponse(
-          CloudLocation("bucket", None),
-          Set("prefix1/", "prefix2/"),
-          Set.empty,
-          None,
-        ),
-      ),
-    )
+    assert(state.partitionResponses == expected)
   }
 
   "PartitionDiscovery" should "discover new partitions" in {
@@ -144,6 +144,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
       continuous         = true,
       interval           = 100.millis,
       wildcardExcludes   = ExcludeIndexes,
+    )
+    val expected = List(
+      PartitionSearcherResponse(
+        CloudLocation("bucket", None),
+        Set("prefix1/", "prefix2/"),
+        Set.empty,
+        None,
+      ),
     )
     val io = for {
       cancelledRef <- Ref[IO].of(false)
@@ -187,23 +195,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
         state,
         cancelledRef,
       ).start
-      _              <- IO.sleep(1000.millis)
+      _              <- AwaitDiscovery.until(state)(_.partitionResponses == expected)
       _              <- cancelledRef.set(true)
       _              <- fiber.join
       readerMgrState <- state.get
     } yield readerMgrState
 
     val state = io.unsafeRunSync()
-    assert(
-      state.partitionResponses == List(
-        PartitionSearcherResponse(
-          CloudLocation("bucket", None),
-          Set("prefix1/", "prefix2/"),
-          Set.empty,
-          None,
-        ),
-      ),
-    )
+    assert(state.partitionResponses == expected)
   }
 
   "PartitionDiscovery" should "discover all partitions when prefix is used" in {
@@ -227,6 +226,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
       continuous         = true,
       interval           = 100.millis,
       wildcardExcludes   = ExcludeIndexes,
+    )
+    val expected = List(
+      PartitionSearcherResponse(
+        CloudLocation("bucket", "prefix1/".some),
+        Set("prefix1/one/", "prefix1/two/", "prefix1/three/"),
+        Set.empty,
+        None,
+      ),
     )
     val io = for {
       cancelledRef <- Ref[IO].of(false)
@@ -260,23 +267,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
         state,
         cancelledRef,
       ).start
-      _              <- IO.sleep(1000.millis)
+      _              <- AwaitDiscovery.until(state)(_.partitionResponses == expected)
       _              <- cancelledRef.set(true)
       _              <- fiber.join
       readerMgrState <- state.get
     } yield readerMgrState
 
     val state = io.unsafeRunSync()
-    assert(
-      state.partitionResponses == List(
-        PartitionSearcherResponse(
-          CloudLocation("bucket", "prefix1/".some),
-          Set("prefix1/one/", "prefix1/two/", "prefix1/three/"),
-          Set.empty,
-          None,
-        ),
-      ),
-    )
+    assert(state.partitionResponses == expected)
   }
 
   "PartitionDiscovery" should "discover all partitions when prefix is used and apply the distribution across tasks" in {
@@ -301,6 +299,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
     List(0 -> "prefix1/subprefix_abc/", 1 -> "prefix1/subprefix_untitled/", 2 -> "prefix1/subprefix_xyz01/").foreach {
       case (i, partition) =>
         val taskId = ConnectorTaskId("sinkName", 3, i)
+        val expected = List(
+          PartitionSearcherResponse(
+            CloudLocation("bucket", "prefix1/".some),
+            Set(partition),
+            Set.empty,
+            None,
+          ),
+        )
         val io = for {
           cancelledRef   <- Ref[IO].of(false)
           readerRef      <- Ref[IO].of(Option.empty[ResultReader])
@@ -338,23 +344,14 @@ class S3PartitionDiscoveryTest extends AnyFlatSpecLike with Matchers with Mockit
             state,
             cancelledRef,
           ).start
-          _              <- IO.sleep(1000.millis)
+          _              <- AwaitDiscovery.until(state)(_.partitionResponses == expected)
           _              <- cancelledRef.set(true)
           _              <- fiber.join
           readerMgrState <- state.get
         } yield readerMgrState
 
         val state = io.unsafeRunSync()
-        assert(
-          state.partitionResponses == List(
-            PartitionSearcherResponse(
-              CloudLocation("bucket", "prefix1/".some),
-              Set(partition),
-              Set.empty,
-              None,
-            ),
-          ),
-        )
+        assert(state.partitionResponses == expected)
     }
   }
 }
