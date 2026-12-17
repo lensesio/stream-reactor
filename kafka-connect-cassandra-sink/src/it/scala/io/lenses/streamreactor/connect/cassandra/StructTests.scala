@@ -21,11 +21,21 @@ import com.datastax.driver.core.utils.Bytes
 import com.datastax.oss.driver.api.core.`type`.DataTypes
 import com.datastax.oss.driver.internal.core.`type`.DefaultTupleType
 import com.datastax.oss.driver.internal.core.`type`.UserDefinedTypeBuilder
+import org.apache.kafka.connect.data.Decimal
 import org.apache.kafka.connect.data.Schema
 import org.apache.kafka.connect.data.SchemaBuilder
 import org.apache.kafka.connect.data.Struct
+import org.apache.kafka.connect.data.{ Date => ConnectDate }
+import org.apache.kafka.connect.data.{ Time => ConnectTime }
+import org.apache.kafka.connect.data.{ Timestamp => ConnectTimestamp }
 import org.apache.kafka.connect.sink.SinkRecord
 
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneOffset
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 import scala.jdk.CollectionConverters.SeqHasAsJava
 
@@ -666,6 +676,156 @@ class StructTests extends TestBase {
       row.getBoolean("\"boolean-col\"") shouldBe true
       row.getInt("\"INT COL\"") shouldBe 5725
       row.getString("\"TEXT.COL\"") shouldBe "foo"
+    }
+  }
+
+  it should "insert Kafka Connect logical types with no transform and no codec settings" in {
+    val configs = makeConnectorProperties(
+      container,
+      keyspaceName,
+      TableConfig(
+        "types",
+        """
+          |_value.bigint as bigintcol,
+          |_value.tsfield as timestampcol,
+          |_value.datefield as datecol,
+          |_value.timefield as timecol,
+          |_value.decimalfield as decimalcol""".stripMargin,
+        Map.empty,
+        "mytopic",
+      ),
+    )
+
+    val expectedInstant = Instant.parse("2026-08-31T19:57:15.870Z")
+    val expectedDate    = LocalDate.of(2026, 8, 31)
+    val expectedTime    = LocalTime.of(19, 57, 15, 870000000)
+    val expectedDecimal = new BigDecimal("1234.5678")
+
+    val schema = SchemaBuilder.struct()
+      .name("Kafka")
+      .field("bigint", Schema.INT64_SCHEMA)
+      .field("tsfield", ConnectTimestamp.SCHEMA)
+      .field("datefield", ConnectDate.SCHEMA)
+      .field("timefield", ConnectTime.SCHEMA)
+      .field("decimalfield", Decimal.schema(expectedDecimal.scale()))
+      .build()
+
+    val value = new Struct(schema)
+      .put("bigint", 1234567L)
+      .put("tsfield", ConnectTimestamp.toLogical(ConnectTimestamp.SCHEMA, expectedInstant.toEpochMilli))
+      .put("datefield", ConnectDate.toLogical(ConnectDate.SCHEMA, expectedDate.toEpochDay.toInt))
+      .put("timefield", ConnectTime.toLogical(ConnectTime.SCHEMA, (expectedTime.toNanoOfDay / 1000000L).toInt))
+      .put("decimalfield", expectedDecimal)
+
+    val record = new SinkRecord("mytopic", 0, null, null, null, value, 1234L)
+
+    val resource = for {
+      testRun <- Resource.fromAutoCloseable(IO(new TestRun(configs)))
+      _       <- Resource.eval(IO(testRun.start()))
+      _       <- Resource.eval(IO(testRun.put(record)))
+      results <- Resource.eval(IO(session.execute(s"SELECT * FROM ${keyspaceName}.types").all().asScala.toList))
+    } yield results
+
+    resource.use(IO(_)).asserting { results =>
+      results.size shouldBe 1
+      val row = results.head
+      row.getLong("bigintcol") shouldBe 1234567L
+      row.getInstant("timestampcol") shouldBe expectedInstant
+      row.getLocalDate("datecol") shouldBe expectedDate
+      row.getLocalTime("timecol") shouldBe expectedTime
+      row.getBigDecimal("decimalcol") shouldBe expectedDecimal
+    }
+  }
+
+  it should "honour codec.timeZone when writing a Kafka Connect Timestamp to a date column" in {
+    val configs = makeConnectorProperties(
+      container,
+      keyspaceName,
+      TableConfig(
+        "types",
+        "_value.bigint as bigintcol, _value.tsfield as timestampcol, _value.tsfield as datecol",
+        Map("codec.timeZone" -> "Asia/Tokyo"),
+        "mytopic",
+      ),
+    )
+
+    // 23:30 UTC has already rolled over to the next day in Tokyo
+    val instant = Instant.parse("2026-08-31T23:30:00Z")
+
+    val schema = SchemaBuilder.struct()
+      .name("Kafka")
+      .field("bigint", Schema.INT64_SCHEMA)
+      .field("tsfield", ConnectTimestamp.SCHEMA)
+      .build()
+
+    val value = new Struct(schema)
+      .put("bigint", 1234567L)
+      .put("tsfield", ConnectTimestamp.toLogical(ConnectTimestamp.SCHEMA, instant.toEpochMilli))
+
+    val record = new SinkRecord("mytopic", 0, null, null, null, value, 1234L)
+
+    val resource = for {
+      testRun <- Resource.fromAutoCloseable(IO(new TestRun(configs)))
+      _       <- Resource.eval(IO(testRun.start()))
+      _       <- Resource.eval(IO(testRun.put(record)))
+      results <- Resource.eval(IO(session.execute(s"SELECT * FROM ${keyspaceName}.types").all().asScala.toList))
+    } yield results
+
+    resource.use(IO(_)).asserting { results =>
+      results.size shouldBe 1
+      val row = results.head
+      row.getInstant("timestampcol") shouldBe instant
+      row.getLocalDate("datecol") shouldBe LocalDate.of(2026, 9, 1)
+    }
+  }
+
+  it should "insert date, timestamp and decimal values in the form the Cassandra source connector emits them" in {
+    val configs = makeConnectorProperties(
+      container,
+      keyspaceName,
+      TableConfig(
+        "types",
+        "_value.bigintcol as bigintcol, _value.timestampcol as timestampcol, _value.datecol as datecol, _value.decimalcol as decimalcol",
+        Map.empty,
+        "mytopic",
+      ),
+    )
+
+    val expectedInstant = Instant.parse("2026-08-31T19:57:15.870Z")
+    val expectedDate    = LocalDate.of(2026, 8, 31)
+    val expectedDecimal = new BigDecimal("1234.5678").setScale(18, RoundingMode.HALF_UP)
+
+    // The schemas and values CassandraTypeConverter in kafka-connect-cassandra builds for these CQL types
+    val schema = SchemaBuilder.struct()
+      .name("types")
+      .field("bigintcol", Schema.OPTIONAL_INT64_SCHEMA)
+      .field("timestampcol", ConnectTimestamp.builder().optional().build())
+      .field("datecol", ConnectDate.builder().optional().build())
+      .field("decimalcol", Decimal.builder(18).optional().build())
+      .build()
+
+    val value = new Struct(schema)
+      .put("bigintcol", 1234567L)
+      .put("timestampcol", java.util.Date.from(expectedInstant))
+      .put("datecol", java.util.Date.from(expectedDate.atStartOfDay(ZoneOffset.UTC).toInstant))
+      .put("decimalcol", expectedDecimal)
+
+    val record = new SinkRecord("mytopic", 0, null, null, null, value, 1234L)
+
+    val resource = for {
+      testRun <- Resource.fromAutoCloseable(IO(new TestRun(configs)))
+      _       <- Resource.eval(IO(testRun.start()))
+      _       <- Resource.eval(IO(testRun.put(record)))
+      results <- Resource.eval(IO(session.execute(s"SELECT * FROM ${keyspaceName}.types").all().asScala.toList))
+    } yield results
+
+    resource.use(IO(_)).asserting { results =>
+      results.size shouldBe 1
+      val row = results.head
+      row.getLong("bigintcol") shouldBe 1234567L
+      row.getInstant("timestampcol") shouldBe expectedInstant
+      row.getLocalDate("datecol") shouldBe expectedDate
+      row.getBigDecimal("decimalcol") shouldBe expectedDecimal
     }
   }
 }

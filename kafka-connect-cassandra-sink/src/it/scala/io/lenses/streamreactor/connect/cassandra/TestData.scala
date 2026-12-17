@@ -98,6 +98,8 @@ trait TestData {
            |timeCol time,
            |timestampCol timestamp,
            |secondsCol timestamp,
+           |decimalCol decimal,
+           |varintCol varint,
            |loaded_at timeuuid,
            |loaded_at2 timeuuid
            |)""".stripMargin.replaceAll("\n", " "),

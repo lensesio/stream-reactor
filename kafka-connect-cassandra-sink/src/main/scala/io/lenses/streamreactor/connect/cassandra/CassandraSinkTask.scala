@@ -21,7 +21,9 @@ import io.lenses.streamreactor.common.util.AsciiArtPrinter.printAsciiHeader
 import io.lenses.streamreactor.common.utils.JarManifestProvided
 import io.lenses.streamreactor.common.utils.ProgressCounter
 import io.lenses.streamreactor.connect.cassandra.CassandraSettings.getOSSCassandraSinkConfig
+import io.lenses.streamreactor.connect.cassandra.CassandraSinkTask.aggregateErrors
 import io.lenses.streamreactor.connect.cassandra.adapters.RecordAdapter
+import io.lenses.streamreactor.connect.cassandra.codecs.CodecProviderClassLoader.withCodecProviderOrdering
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.connect.errors.ConnectException
@@ -70,7 +72,11 @@ class CassandraSinkTask extends SinkTask with StrictLogging with JarManifestProv
                                                errors,
         )
         try {
-          processor.start(getOSSCassandraSinkConfig(settings).asJava)
+          // This is the only place a dsbulk ConvertingCodecFactory is built, and it resolves its providers off the
+          // context classloader; see CodecProviderClassLoader for why the ordering cannot be left to chance.
+          withCodecProviderOrdering {
+            processor.start(getOSSCassandraSinkConfig(settings).asJava)
+          }
         } catch {
           case e: Throwable =>
             logger.error(s"[$connectorName]Failed to start Cassandra Processor due to configuration error.", e)
@@ -98,11 +104,12 @@ class CassandraSinkTask extends SinkTask with StrictLogging with JarManifestProv
   override def put(records: util.Collection[SinkRecord]): Unit = {
     logger.debug(s"[$connectorName]Putting records to Cassandra sink: " + records.size())
     //if errors are present aggregate them and throw an exception
-    val errorList = errors.getAndSet(List.empty)
-    if (errorList.nonEmpty) {
-      val errorMessage = errorList.map(_.getMessage).mkString("\n")
-      logger.error(s"[$connectorName]Errors occurred during processing: $errorMessage")
-      throw new ConnectException(s"Errors occurred during processing: $errorMessage")
+    errors.getAndSet(List.empty) match {
+      case Nil => ()
+      case errorList =>
+        val exception = aggregateErrors(errorList)
+        logger.error(s"[$connectorName]${exception.getMessage}", exception.getCause)
+        throw exception
     }
     val seq = records.asScala.toVector
     sinkSettings.filter(_.enableProgress).foreach(_ => progressCounter.update(seq))
@@ -143,4 +150,22 @@ class CassandraSinkTask extends SinkTask with StrictLogging with JarManifestProv
 
   private def connectorName: String =
     sinkSettings.map(_.connectorName).getOrElse("Unknown-CassandraSinkTask")
+}
+
+object CassandraSinkTask {
+
+  /**
+   * Folds the failures accumulated since the last `put` into the exception that kills the task.
+   *
+   * The causes matter as much as the messages. `CassandraProcessor` records each one, but it does so from a
+   * mapping-executor thread whose MDC carries no connector name, so an exception that keeps only `getMessage` leaves
+   * the operator with a description of which record failed and no indication of why.
+   */
+  private[cassandra] def aggregateErrors(errorList: List[CassandraProcessorException]): ConnectException = {
+    val message   = errorList.map(_.getMessage).mkString("\n")
+    val causes    = errorList.flatMap(e => Option(e.getCause))
+    val exception = new ConnectException(s"Errors occurred during processing: $message", causes.headOption.orNull)
+    causes.drop(1).foreach(exception.addSuppressed)
+    exception
+  }
 }
