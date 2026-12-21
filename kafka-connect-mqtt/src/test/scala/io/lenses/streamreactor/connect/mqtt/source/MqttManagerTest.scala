@@ -17,13 +17,16 @@ package io.lenses.streamreactor.connect.mqtt.source
 
 import io.lenses.kcql.Kcql
 import io.lenses.streamreactor.connect.converters.source.BytesConverter
+import io.lenses.streamreactor.connect.converters.source.Converter
 import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
 import org.apache.kafka.connect.errors.ConnectException
 import org.apache.kafka.connect.source.SourceRecord
 import org.eclipse.paho.client.mqttv3.IMqttClient
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttException
+import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.mockito.ArgumentMatchers.{ any => anyArg }
+import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.Mockito
 import org.mockito.MockitoSugar
 import org.scalatest.concurrent.Eventually
@@ -61,8 +64,32 @@ class MqttManagerTest extends AnyWordSpec with Matchers with MockitoSugar with E
     sslCertKeyFile       = None,
   )
 
-  private def newManager(client: IMqttClient, settings: MqttSourceSettings = baseSettings): MqttManager =
-    new MqttManager(_ => new MqttConnectOptions(), Map(topic -> new BytesConverter), settings, (_, _) => client)
+  private def newManager(
+    client:    IMqttClient,
+    settings:  MqttSourceSettings = baseSettings,
+    converter: Converter          = new BytesConverter,
+  ): MqttManager =
+    new MqttManager(_ => new MqttConnectOptions(), Map(topic -> converter), settings, (_, _) => client)
+
+  private def connectedClient(): IMqttClient = {
+    val client = mock[IMqttClient]
+    when(client.isConnected).thenReturn(true)
+    client
+  }
+
+  private def message(payload: String, id: Int, qos: Int = 1, duplicate: Boolean = false): MqttMessage = {
+    // setDuplicate is protected: outside tests only Paho calls it, on reception.
+    val message = new MqttMessage(payload.getBytes) { setDuplicate(duplicate) }
+    message.setId(id)
+    message.setQos(qos)
+    message
+  }
+
+  private def poll(manager: MqttManager): util.LinkedList[SourceRecord] = {
+    val records = new util.LinkedList[SourceRecord]()
+    manager.getRecords(records)
+    records
+  }
 
   private def anyTopics: Array[String] = anyArg(classOf[Array[String]])
   private def anyQos:    Array[Int]    = anyArg(classOf[Array[Int]])
@@ -243,6 +270,124 @@ class MqttManagerTest extends AnyWordSpec with Matchers with MockitoSugar with E
         manager.connectComplete(reconnect = true, "tcp://localhost:1883")
 
         verify(client, never).subscribe(anyTopics, anyQos)
+      }
+    }
+
+    "acknowledging manually" should {
+      val manualAcks = baseSettings.copy(manualAcks = true, processDuplicates = true)
+      val failingConverter = new Converter {
+        override def convert(
+          kafkaTopic:   String,
+          sourceTopic:  String,
+          messageId:    String,
+          bytes:        Array[Byte],
+          keys:         Seq[String],
+          keyDelimiter: String,
+          properties:   Map[String, String],
+        ): SourceRecord = throw new RuntimeException("bad payload")
+      }
+
+      "leave acknowledgements to Paho unless enabled" in {
+        val client  = connectedClient()
+        val manager = newManager(client)
+
+        manager.messageArrived(topic, message("a", id = 1))
+        manager.acknowledge(poll(manager).getFirst)
+
+        verify(client, never).setManualAcks(true)
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+      }
+
+      "acknowledge a message only once its record is committed" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks)
+        val order   = inOrder(client)
+        order.verify(client).setManualAcks(true)
+        order.verify(client).connect(anyArg(classOf[MqttConnectOptions]))
+
+        manager.messageArrived(topic, message("a", id = 42))
+        val records = poll(manager)
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+
+        manager.acknowledge(records.getFirst)
+        verify(client).messageArrivedComplete(42, 1)
+      }
+
+      "not acknowledge a QoS 0 message" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks)
+
+        manager.messageArrived(topic, message("a", id = 0, qos = 0))
+        manager.acknowledge(poll(manager).getFirst)
+
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+      }
+
+      "drop the retransmission of a message awaiting its commit" in {
+        val manager = newManager(connectedClient(), manualAcks)
+
+        manager.messageArrived(topic, message("a", id = 7))
+        manager.messageArrived(topic, message("a", id = 7, duplicate = true))
+
+        poll(manager) should have size 1
+      }
+
+      "acknowledge a skipped duplicate after the messages received before it" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks.copy(processDuplicates = false))
+
+        manager.messageArrived(topic, message("a", id = 1))
+        manager.messageArrived(topic, message("b", id = 2, duplicate = true))
+        val records = poll(manager)
+        records should have size 1
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+
+        manager.acknowledge(records.getFirst)
+        val order = inOrder(client)
+        order.verify(client).messageArrivedComplete(1, 1)
+        order.verify(client).messageArrivedComplete(2, 1)
+      }
+
+      "acknowledge a message whose conversion error is swallowed" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks.copy(throwOnConversion = false), failingConverter)
+
+        manager.messageArrived(topic, message("bad", id = 5))
+
+        verify(client).messageArrivedComplete(5, 1)
+      }
+
+      "not acknowledge a message whose conversion error is thrown" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks, failingConverter)
+
+        a[RuntimeException] should be thrownBy manager.messageArrived(topic, message("bad", id = 5))
+
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+      }
+
+      "not acknowledge a record received before a connection loss" in {
+        val client  = connectedClient()
+        val manager = newManager(client, manualAcks)
+
+        manager.messageArrived(topic, message("a", id = 7))
+        val records = poll(manager)
+        manager.connectionLost(new MqttException(MqttException.REASON_CODE_CONNECTION_LOST.toInt))
+        manager.acknowledge(records.getFirst)
+
+        verify(client, never).messageArrivedComplete(anyInt, anyInt)
+      }
+
+      "fail getRecords() when the broker grants QoS 0" in {
+        val client = connectedClient()
+        doAnswer((_: Array[String], qos: Array[Int]) => qos(0) = 0).when(client).subscribe(anyTopics, anyQos)
+
+        val manager = newManager(client, manualAcks)
+        manager.connectComplete(reconnect = false, "tcp://localhost:1883")
+
+        eventually {
+          a[ConnectException] should be thrownBy manager.getRecords(new util.LinkedList[SourceRecord]())
+        }
       }
     }
   }

@@ -17,6 +17,7 @@ package io.lenses.streamreactor.connect.mqtt.source
 
 import io.lenses.kcql.Kcql
 import io.lenses.streamreactor.connect.converters.source.Converter
+import io.lenses.streamreactor.connect.mqtt.config.MqttConfigConstants
 import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
 import com.typesafe.scalalogging.StrictLogging
 import org.apache.kafka.common.config.ConfigException
@@ -60,7 +61,10 @@ class MqttManager(
     thread
   }
 
+  private val ackTracker = Option.when(settings.manualAcks)(new ManualAckTracker(sendPubAck))
+
   private val client = createMqttClient()
+  if (settings.manualAcks) client.setManualAcks(true)
   client.setCallback(this)
 
   logger.info(s"Connecting to ${settings.connection}")
@@ -78,6 +82,19 @@ class MqttManager(
         client.disconnectForcibly(0, 1000)
     } finally client.close()
   }
+
+  /** Acknowledges to the broker the message a committed record came from. A no-op without manual acks. */
+  def acknowledge(record: SourceRecord): Unit = ackTracker.foreach(_.acknowledge(record))
+
+  private def sendPubAck(packetId: Int): Unit =
+    // A PUBACK queued while disconnected would leave on the next connection, where packet ids start over.
+    if (client.isConnected) {
+      try client.messageArrivedComplete(packetId, 1)
+      catch {
+        case e: MqttException =>
+          logger.warn(s"Could not acknowledge MQTT message id=$packetId, the broker will redeliver it", e)
+      }
+    }
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
@@ -105,6 +122,9 @@ class MqttManager(
         s"Message received on topic [$topic]. Message id =[${message.getId}] , isDuplicate=${message.isDuplicate}, payload=$msg",
       )
     }
+
+    val acks = ackTracker.filter(_ => message.getQos > 0)
+    if (acks.exists(!_.admit(message.getId, message.isDuplicate))) return
 
     val matched = sourceToTopicMap
       .filter(t => checkTopic(topic, t._2))
@@ -145,7 +165,7 @@ class MqttManager(
                                  kcql.getKeyDelimeter,
         )) match {
           case Some(record) =>
-            queue.add(record)
+            queue.add(acks.fold(record)(_.track(message.getId, record)))
             message.setRetained(false)
           //message.setPayload(Array.empty)
           case None =>
@@ -156,19 +176,25 @@ class MqttManager(
               throw new RuntimeException(
                 s"Error converting message with id:${message.getId} on topic:$topic. 'null' record returned by converter",
               )
+            else acks.foreach(_.skip(message.getId))
         }
 
       } catch {
         case e: Exception =>
           logger.error(s"Error handling message with id:${message.getId} on topic:$topic", e)
           if (settings.throwOnConversion) throw e
-          else logger.warn(s"Error is handled. Message will be lost! Id = ${message.getId} on topic=$topic")
+          else {
+            logger.warn(s"Error is handled. Message will be lost! Id = ${message.getId} on topic=$topic")
+            acks.foreach(_.skip(message.getId))
+          }
       }
-    }
+    } else acks.foreach(_.skip(message.getId))
   }
 
-  override def connectionLost(cause: Throwable): Unit =
+  override def connectionLost(cause: Throwable): Unit = {
     logger.warn("Connection lost. Re-connecting is set to true", cause)
+    ackTracker.foreach(_.reset())
+  }
 
   def getRecords(target: util.Collection[SourceRecord]): Int = {
     Option(subscribeError.get()).foreach { e =>
@@ -200,6 +226,10 @@ class MqttManager(
       topics.zip(qos).foreach {
         case (topic, 0x80) =>
           throw new ConnectException(s"The MQTT broker rejected the subscription to topic $topic (SUBACK 0x80)")
+        case (topic, 0) if settings.manualAcks =>
+          throw new ConnectException(
+            s"The MQTT broker granted QoS 0 for topic $topic, ${MqttConfigConstants.MANUAL_ACKS_CONFIG} needs QoS 1",
+          )
         case _ =>
       }
       if (reconnect)

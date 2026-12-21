@@ -29,6 +29,7 @@ import com.sksamuel.avro4s.RecordFormat
 import com.typesafe.scalalogging.StrictLogging
 import org.apache.kafka.connect.data.Schema
 import org.apache.kafka.connect.data.Struct
+import org.apache.kafka.connect.source.SourceRecord
 import org.apache.kafka.connect.source.SourceTaskContext
 import org.eclipse.paho.client.mqttv3.MqttClient
 import org.eclipse.paho.client.mqttv3.MqttMessage
@@ -164,6 +165,60 @@ class MqttSourceTaskIT extends AnyWordSpec with ForAllTestContainer with Matcher
     }
 
     task.stop()
+  }
+
+  "should redeliver after a restart the messages whose record was not committed, with manual acknowledgements" in {
+    val source = "/mqttManualAcks"
+    val props = Map(
+      MqttConfigConstants.HOSTS_CONFIG               -> getMqttConnectionUrl,
+      MqttConfigConstants.KCQL_CONFIG                -> s"INSERT INTO kafkaTopic SELECT * FROM $source",
+      MqttConfigConstants.QS_CONFIG                  -> "1",
+      MqttConfigConstants.CLIENT_ID_CONFIG           -> UUID.randomUUID().toString,
+      MqttConfigConstants.CLEAN_SESSION_CONFIG       -> "false",
+      MqttConfigConstants.PROCESS_DUPES_CONFIG       -> "true",
+      MqttConfigConstants.MANUAL_ACKS_CONFIG         -> "true",
+      MqttConfigConstants.CONNECTION_TIMEOUT_CONFIG  -> "1000",
+      MqttConfigConstants.KEEP_ALIVE_INTERVAL_CONFIG -> "1000",
+    ).asJava
+
+    def startTask(): MqttSourceTask = {
+      val task    = new MqttSourceTask
+      val context = mock[SourceTaskContext]
+      when(context.configs()).thenReturn(props)
+      task.initialize(context)
+      task.start(props)
+      task
+    }
+
+    def poll(task: MqttSourceTask, count: Int, timeoutMs: Long): Seq[SourceRecord] = {
+      val records  = Seq.newBuilder[SourceRecord]
+      val deadline = System.currentTimeMillis() + timeoutMs
+      while (records.knownSize < count && System.currentTimeMillis() < deadline) {
+        records ++= task.poll().asScala
+      }
+      records.result()
+    }
+
+    def payloads(records: Seq[SourceRecord]): Seq[String] =
+      records.map(r => new String(r.value().asInstanceOf[Array[Byte]]))
+
+    val task = startTask()
+    Thread.sleep(2000)
+    publishMessage(source, "committed".getBytes())
+    publishMessage(source, "uncommitted".getBytes())
+
+    val records = poll(task, count = 2, timeoutMs = 10000)
+    payloads(records) shouldBe Seq("committed", "uncommitted")
+    task.commitRecord(records.head, null)
+    task.stop()
+
+    val restarted = startTask()
+    try {
+      // Waits for a second record that must never come: only the uncommitted message is redelivered.
+      payloads(poll(restarted, count = 2, timeoutMs = 5000)) shouldBe Seq("uncommitted")
+    } finally {
+      restarted.stop()
+    }
   }
 
   private def publishMessage(topic: String, payload: Array[Byte]): Unit = {
