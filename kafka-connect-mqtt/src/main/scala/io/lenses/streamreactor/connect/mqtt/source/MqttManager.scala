@@ -20,14 +20,18 @@ import io.lenses.streamreactor.connect.converters.source.Converter
 import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
 import com.typesafe.scalalogging.StrictLogging
 import org.apache.kafka.common.config.ConfigException
+import org.apache.kafka.connect.errors.ConnectException
 import org.apache.kafka.connect.source.SourceRecord
 import org.eclipse.paho.client.mqttv3._
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 
 import java.util
 import java.util.Base64
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.ListHasAsScala
 
 class MqttManager(
@@ -47,6 +51,15 @@ class MqttManager(
   private val regexMap = kcqlArray.filter(_.getWithRegex != null).map(k => k -> k.getWithRegex.r).toMap
   private val options  = connectionFn(settings)
 
+  private val subscribeError = new AtomicReference[Throwable]()
+  // connectComplete() runs on Paho's callback thread. Subscribing from it blocks that thread until SUBACK, and a
+  // persistent session replaying more than 10 queued messages ahead of SUBACK then deadlocks the client.
+  private val subscribeExecutor = Executors.newSingleThreadExecutor { (r: Runnable) =>
+    val thread = new Thread(r, s"mqtt-source-subscribe-${settings.clientId}")
+    thread.setDaemon(true)
+    thread
+  }
+
   private val client = createMqttClient()
   client.setCallback(this)
 
@@ -56,13 +69,15 @@ class MqttManager(
 
   // disconnect() throws when the connection is already lost. The client must still be closed, otherwise
   // Paho's automatic reconnect brings it back after the task has stopped.
-  override def close(): Unit =
+  override def close(): Unit = {
+    subscribeExecutor.shutdown()
     try client.disconnect(5000)
     catch {
       case e: MqttException =>
         logger.warn("Could not disconnect the MQTT client gracefully, forcing it before close", e)
         client.disconnectForcibly(0, 1000)
     } finally client.close()
+  }
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
@@ -155,7 +170,10 @@ class MqttManager(
   override def connectionLost(cause: Throwable): Unit =
     logger.warn("Connection lost. Re-connecting is set to true", cause)
 
-  def getRecords(target: util.Collection[SourceRecord]): Int =
+  def getRecords(target: util.Collection[SourceRecord]): Int = {
+    Option(subscribeError.get()).foreach { e =>
+      throw new ConnectException("The MQTT source could not subscribe to its topics", e)
+    }
     Option(queue.poll(settings.pollingTimeout.toLong, TimeUnit.MILLISECONDS)) match {
       case Some(x) =>
         target.add(x)
@@ -163,17 +181,37 @@ class MqttManager(
       case None =>
         0
     }
+  }
 
-  override def connectComplete(reconnect: Boolean, serverURI: String): Unit = {
-    val topic = sourceToTopicMap.keySet.toArray
-    val qos   = Array.fill(sourceToTopicMap.keySet.size)(settings.mqttQualityOfService)
+  override def connectComplete(reconnect: Boolean, serverURI: String): Unit =
+    try subscribeExecutor.execute(() => subscribe(reconnect))
+    catch {
+      case _: RejectedExecutionException => logger.debug("Not subscribing, the MQTT source is closing")
+    }
 
-    if (reconnect)
-      logger.warn(s"Reconnected. Resubscribing to topic $topic...")
-    client.subscribe(topic, qos)
-    if (reconnect)
-      logger.warn(s"Resubscribed to topic $topic with QoS $qos")
-    else logger.info(s"Subscribed to topic $topic with QoS $qos")
+  private def subscribe(reconnect: Boolean): Unit = {
+    val topics = sourceToTopicMap.keySet.toArray
+    val qos    = Array.fill(topics.length)(settings.mqttQualityOfService)
+    try {
+      if (reconnect)
+        logger.warn(s"Reconnected. Resubscribing to topics ${topics.mkString(",")}...")
+      // Paho overwrites qos with the QoS granted for each topic, 0x80 meaning the broker refused it.
+      client.subscribe(topics, qos)
+      topics.zip(qos).foreach {
+        case (topic, 0x80) =>
+          throw new ConnectException(s"The MQTT broker rejected the subscription to topic $topic (SUBACK 0x80)")
+        case _ =>
+      }
+      if (reconnect)
+        logger.warn(s"Resubscribed to topics ${topics.mkString(",")} with QoS ${qos.mkString(",")}")
+      else logger.info(s"Subscribed to topics ${topics.mkString(",")} with QoS ${qos.mkString(",")}")
+    } catch {
+      case e: Exception if !client.isConnected =>
+        logger.warn("Subscription interrupted by a connection loss, it is retried on reconnect", e)
+      case e: Exception =>
+        logger.error(s"Failed to subscribe to topics ${topics.mkString(",")}", e)
+        val _ = subscribeError.compareAndSet(null, e)
+    }
   }
 }
 
