@@ -53,6 +53,28 @@ class MqttSourceSettingsTest extends AnyWordSpec with Matchers {
       settings.connectionTimeout shouldBe 1000
       settings.pollingTimeout shouldBe 500
       settings.connection shouldBe "mqtt://localhost:61612?wireFormat.maxFrameSize=100000"
+      settings.manualAcks shouldBe false
+    }
+
+    "enable manual acknowledgements only with QoS 1 and duplicates processed" in {
+      def settings(qos: Int, processDuplicates: Boolean = true) = MqttSourceSettings {
+        MqttSourceConfig(
+          Map(
+            MqttConfigConstants.HOSTS_CONFIG         -> "mqtt://localhost:61612",
+            MqttConfigConstants.KCQL_CONFIG          -> "INSERT INTO kTopic SELECT * FROM mqttSource",
+            MqttConfigConstants.QS_CONFIG            -> qos.toString,
+            MqttConfigConstants.CLEAN_SESSION_CONFIG -> "false",
+            MqttConfigConstants.CLIENT_ID_CONFIG     -> "someid",
+            MqttConfigConstants.PROCESS_DUPES_CONFIG -> processDuplicates.toString,
+            MqttConfigConstants.MANUAL_ACKS_CONFIG   -> "true",
+          ),
+        )
+      }
+
+      settings(qos = 1).manualAcks shouldBe true
+      a[ConfigException] should be thrownBy settings(qos = 0)
+      a[ConfigException] should be thrownBy settings(qos = 2)
+      a[ConfigException] should be thrownBy settings(qos = 1, processDuplicates = false)
     }
 
     "converted defaults to BytesConverter if not provided" in {

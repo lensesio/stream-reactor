@@ -15,6 +15,7 @@
  */
 package io.lenses.streamreactor.connect.mqtt.config
 
+import com.typesafe.scalalogging.StrictLogging
 import io.lenses.streamreactor.connect.converters.source.BytesConverter
 import io.lenses.streamreactor.connect.converters.source.Converter
 import org.apache.kafka.common.config.ConfigException
@@ -45,6 +46,7 @@ case class MqttSourceSettings(
   logMessageReceived:   Boolean = false,
   avro:                 Boolean = false,
   processDuplicates:    Boolean = false,
+  manualAcks:           Boolean = false,
 ) {
 
   def asMap(): java.util.Map[String, String] = {
@@ -64,11 +66,12 @@ case class MqttSourceSettings(
     map.put(MqttConfigConstants.KCQL_CONFIG, kcql.mkString(";"))
     map.put(MqttConfigConstants.LOG_MESSAGE_ARRIVED_KEY, logMessageReceived.toString)
     map.put(MqttConfigConstants.PROCESS_DUPES_CONFIG, processDuplicates.toString)
+    map.put(MqttConfigConstants.MANUAL_ACKS_CONFIG, manualAcks.toString)
     map
   }
 }
 
-object MqttSourceSettings {
+object MqttSourceSettings extends StrictLogging {
   def apply(config: MqttSourceConfig): MqttSourceSettings = {
     def getFile(configKey: String) = Option(config.getString(configKey))
 
@@ -122,6 +125,29 @@ object MqttSourceSettings {
       throw new ConfigException(s"${MqttConfigConstants.QS_CONFIG} is not valid. Can be 0,1 or 2")
     }
 
+    val manualAcks = config.getBoolean(MqttConfigConstants.MANUAL_ACKS_CONFIG)
+    if (manualAcks && qs != 1) {
+      throw new ConfigException(
+        s"${MqttConfigConstants.MANUAL_ACKS_CONFIG} requires ${MqttConfigConstants.QS_CONFIG}=1. QoS 0 has no " +
+          "acknowledgement and QoS 2 cannot redeliver an uncommitted message after a task restart.",
+      )
+    }
+    if (manualAcks && !config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG)) {
+      throw new ConfigException(
+        s"${MqttConfigConstants.MANUAL_ACKS_CONFIG} requires ${MqttConfigConstants.PROCESS_DUPES_CONFIG}=true. " +
+          "The broker flags the messages it redelivers as duplicates, skipping them would lose them.",
+      )
+    }
+    if (
+      manualAcks && (config.getBoolean(MqttConfigConstants.CLEAN_SESSION_CONFIG) ||
+        Option(config.getString(MqttConfigConstants.CLIENT_ID_CONFIG)).forall(_.isEmpty))
+    ) {
+      logger.warn(
+        s"${MqttConfigConstants.MANUAL_ACKS_CONFIG} only redelivers uncommitted messages after a restart with " +
+          s"${MqttConfigConstants.CLEAN_SESSION_CONFIG}=false and a fixed ${MqttConfigConstants.CLIENT_ID_CONFIG}",
+      )
+    }
+
     val avro = if (config.getString(MqttConfigConstants.AVRO_CONVERTERS_SCHEMA_FILES).isEmpty) false else true
 
     MqttSourceSettings(
@@ -145,6 +171,7 @@ object MqttSourceSettings {
       config.getBoolean(MqttConfigConstants.LOG_MESSAGE_ARRIVED_KEY),
       avro              = avro,
       processDuplicates = config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG),
+      manualAcks        = manualAcks,
     )
   }
 }

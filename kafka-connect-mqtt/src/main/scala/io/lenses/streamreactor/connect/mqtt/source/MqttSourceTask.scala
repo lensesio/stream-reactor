@@ -24,6 +24,7 @@ import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
 import io.lenses.streamreactor.connect.mqtt.connection.MqttClientConnectionFn
 import io.lenses.streamreactor.common.util.AsciiArtPrinter.printAsciiHeader
 import com.typesafe.scalalogging.StrictLogging
+import org.apache.kafka.clients.producer.RecordMetadata
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.connect.source.SourceRecord
 import org.apache.kafka.connect.source.SourceTask
@@ -101,6 +102,9 @@ class MqttSourceTask extends SourceTask with StrictLogging with JarManifestProvi
     }
     records
   }
+
+  override def commitRecord(record: SourceRecord, metadata: RecordMetadata): Unit =
+    mqttManager.foreach(_.acknowledge(record))
 
   /**
    * Shutdown connections

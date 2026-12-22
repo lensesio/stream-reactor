@@ -240,6 +240,17 @@ object MqttSourceConfig {
       ConfigDef.Width.SHORT,
       MqttConfigConstants.PROCESS_DUPES_DISPLAY,
     )
+    .define(
+      MqttConfigConstants.MANUAL_ACKS_CONFIG,
+      Type.BOOLEAN,
+      false,
+      Importance.MEDIUM,
+      MqttConfigConstants.MANUAL_ACKS_DOC,
+      "Connection",
+      2,
+      ConfigDef.Width.SHORT,
+      MqttConfigConstants.MANUAL_ACKS_DISPLAY,
+    )
 }
 
 case class MqttSourceConfig(props: Map[String, String])
