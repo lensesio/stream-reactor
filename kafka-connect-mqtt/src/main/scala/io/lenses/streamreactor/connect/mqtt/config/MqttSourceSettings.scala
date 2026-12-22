@@ -132,15 +132,19 @@ object MqttSourceSettings extends StrictLogging {
           "acknowledgement and QoS 2 cannot redeliver an uncommitted message after a task restart.",
       )
     }
+    if (manualAcks && !config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG)) {
+      throw new ConfigException(
+        s"${MqttConfigConstants.MANUAL_ACKS_CONFIG} requires ${MqttConfigConstants.PROCESS_DUPES_CONFIG}=true. " +
+          "The broker flags the messages it redelivers as duplicates, skipping them would lose them.",
+      )
+    }
     if (
       manualAcks && (config.getBoolean(MqttConfigConstants.CLEAN_SESSION_CONFIG) ||
-        !config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG) ||
         Option(config.getString(MqttConfigConstants.CLIENT_ID_CONFIG)).forall(_.isEmpty))
     ) {
       logger.warn(
         s"${MqttConfigConstants.MANUAL_ACKS_CONFIG} only redelivers uncommitted messages after a restart with " +
-          s"${MqttConfigConstants.CLEAN_SESSION_CONFIG}=false, a fixed ${MqttConfigConstants.CLIENT_ID_CONFIG} and " +
-          s"${MqttConfigConstants.PROCESS_DUPES_CONFIG}=true",
+          s"${MqttConfigConstants.CLEAN_SESSION_CONFIG}=false and a fixed ${MqttConfigConstants.CLIENT_ID_CONFIG}",
       )
     }
 

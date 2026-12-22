@@ -148,7 +148,7 @@ object MqttConfigConstants {
 
   val MANUAL_ACKS_CONFIG = s"$CONNECTOR_PREFIX.manual.acks"
   val MANUAL_ACKS_DOC =
-    "Acknowledge a QoS 1 MQTT message only once Kafka Connect has committed its record, so that the broker redelivers what was not written to Kafka. Requires connect.mqtt.service.quality=1. To get redelivery after a restart also set connect.mqtt.clean=false, a fixed connect.mqtt.client.id and connect.mqtt.process.duplicates=true."
+    "Acknowledge a QoS 1 MQTT message only once Kafka Connect has committed its record, so that the broker redelivers what was not written to Kafka. Requires connect.mqtt.service.quality=1 and connect.mqtt.process.duplicates=true. To get redelivery after a restart also set connect.mqtt.clean=false and a fixed connect.mqtt.client.id."
   val MANUAL_ACKS_DISPLAY = "Manual MQTT acknowledgements"
 
 }

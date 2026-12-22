@@ -332,22 +332,6 @@ class MqttManagerTest extends AnyWordSpec with Matchers with MockitoSugar with E
         poll(manager) should have size 1
       }
 
-      "acknowledge a skipped duplicate after the messages received before it" in {
-        val client  = connectedClient()
-        val manager = newManager(client, manualAcks.copy(processDuplicates = false))
-
-        manager.messageArrived(topic, message("a", id = 1))
-        manager.messageArrived(topic, message("b", id = 2, duplicate = true))
-        val records = poll(manager)
-        records should have size 1
-        verify(client, never).messageArrivedComplete(anyInt, anyInt)
-
-        manager.acknowledge(records.getFirst)
-        val order = inOrder(client)
-        order.verify(client).messageArrivedComplete(1, 1)
-        order.verify(client).messageArrivedComplete(2, 1)
-      }
-
       "acknowledge a message whose conversion error is swallowed" in {
         val client  = connectedClient()
         val manager = newManager(client, manualAcks.copy(throwOnConversion = false), failingConverter)

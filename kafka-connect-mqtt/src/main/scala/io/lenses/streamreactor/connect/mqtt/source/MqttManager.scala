@@ -188,7 +188,7 @@ class MqttManager(
             acks.foreach(_.skip(message.getId))
           }
       }
-    } else acks.foreach(_.skip(message.getId))
+    }
   }
 
   override def connectionLost(cause: Throwable): Unit = {
