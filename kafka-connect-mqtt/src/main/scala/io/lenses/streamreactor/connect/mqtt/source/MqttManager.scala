@@ -34,6 +34,7 @@ class MqttManager(
   connectionFn:  MqttSourceSettings => MqttConnectOptions,
   convertersMap: Map[String, Converter],
   settings:      MqttSourceSettings,
+  clientFactory: (String, String) => IMqttClient = new MqttClient(_, _, new MemoryPersistence()),
 ) extends AutoCloseable
     with StrictLogging
     with MqttCallbackExtended {
@@ -53,16 +54,21 @@ class MqttManager(
   client.connect(options)
   logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
 
-  override def close(): Unit = {
-    client.disconnect(5000)
-    client.close()
-  }
+  // disconnect() throws when the connection is already lost. The client must still be closed, otherwise
+  // Paho's automatic reconnect brings it back after the task has stopped.
+  override def close(): Unit =
+    try client.disconnect(5000)
+    catch {
+      case e: MqttException =>
+        logger.warn("Could not disconnect the MQTT client gracefully, forcing it before close", e)
+        client.disconnectForcibly(0, 1000)
+    } finally client.close()
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
-  private def createMqttClient(): MqttClient = {
+  private def createMqttClient(): IMqttClient = {
     val servers = settings.connection.split(',').map(_.trim).filter(_.nonEmpty)
-    new MqttClient(servers.head, settings.clientId, new MemoryPersistence())
+    clientFactory(servers.head, settings.clientId)
   }
 
   private def compareTopic(actualTopic: String, subscribedTopic: String): Boolean =

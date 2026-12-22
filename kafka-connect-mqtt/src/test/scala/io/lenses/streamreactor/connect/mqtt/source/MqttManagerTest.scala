@@ -15,11 +15,40 @@
  */
 package io.lenses.streamreactor.connect.mqtt.source
 
+import io.lenses.kcql.Kcql
+import io.lenses.streamreactor.connect.converters.source.BytesConverter
+import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
+import org.eclipse.paho.client.mqttv3.IMqttClient
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions
+import org.eclipse.paho.client.mqttv3.MqttException
+import org.mockito.MockitoSugar
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
-import io.lenses.kcql.Kcql
 
-class MqttManagerTest extends AnyWordSpec with Matchers {
+class MqttManagerTest extends AnyWordSpec with Matchers with MockitoSugar {
+
+  private val topic = "/test/topic"
+
+  private val baseSettings = MqttSourceSettings(
+    connection           = "tcp://localhost:1883",
+    user                 = None,
+    password             = None,
+    clientId             = "test-client-id",
+    sourcesToConverters  = Map(topic -> classOf[BytesConverter].getCanonicalName),
+    throwOnConversion    = true,
+    kcql                 = Array(s"INSERT INTO kafka_topic SELECT * FROM $topic"),
+    mqttQualityOfService = 1,
+    connectionTimeout    = 1000,
+    pollingTimeout       = 50,
+    cleanSession         = false,
+    keepAliveInterval    = 1000,
+    sslCACertFile        = None,
+    sslCertFile          = None,
+    sslCertKeyFile       = None,
+  )
+
+  private def newManager(client: IMqttClient, settings: MqttSourceSettings = baseSettings): MqttManager =
+    new MqttManager(_ => new MqttConnectOptions(), Map(topic -> new BytesConverter), settings, (_, _) => client)
 
   "The MqttManager" when {
     "calling remplaceSlashes" should {
@@ -89,6 +118,31 @@ class MqttManagerTest extends AnyWordSpec with Matchers {
           case (kcql: Kcql, source: String, expected: String) =>
             MqttManager.replaceSlashes(kcql, source) should equal(expected)
         }
+      }
+    }
+
+    "closing" should {
+      "disconnect then close the client" in {
+        val client = mock[IMqttClient]
+
+        newManager(client).close()
+
+        val order = inOrder(client)
+        order.verify(client).disconnect(5000)
+        order.verify(client).close()
+        verify(client, never).disconnectForcibly(0, 1000)
+      }
+
+      "force the disconnect and still close the client when disconnect() throws" in {
+        val client = mock[IMqttClient]
+        doThrow(new MqttException(MqttException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED.toInt))
+          .when(client).disconnect(5000)
+
+        newManager(client).close()
+
+        val order = inOrder(client)
+        order.verify(client).disconnectForcibly(0, 1000)
+        order.verify(client).close()
       }
     }
   }
