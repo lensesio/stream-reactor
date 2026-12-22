@@ -328,6 +328,49 @@ class MqttManagerIT extends AnyWordSpec with ForAllTestContainer with Matchers w
 
     }
 
+    "process more than 10 messages replayed by a persistent session ahead of the subscription" in {
+      val source           = "/mqttReplayTopic"
+      val target           = "kafkaTopic"
+      val sourcesToConvMap = Map(source -> new BytesConverter)
+      val settings = MqttSourceSettings(
+        getMqttConnectionUrl,
+        None,
+        None,
+        "MqttManagerTestReplay",
+        sourcesToConvMap.map { case (k, v) => k -> v.getClass.getCanonicalName },
+        throwOnConversion = true,
+        Array(s"INSERT INTO $target SELECT * FROM $source"),
+        qs,
+        connectionTimeout,
+        pollingTimeout,
+        cleanSession = false,
+        keepAlive,
+        None,
+        None,
+        None,
+      )
+
+      val mqttManagerTmp = new MqttManager(MqttClientConnectionFn.apply, sourcesToConvMap, settings)
+      Thread.sleep(2000)
+      mqttManagerTmp.close()
+
+      // Paho's callback queue holds 10 messages: the broker replays more than that right after CONNACK.
+      val messages = (1 to 15).map(i => s"message$i")
+      messages.foreach(m => publishMessage(source, m.getBytes()))
+
+      val mqttManager = new MqttManager(MqttClientConnectionFn.apply, sourcesToConvMap, settings)
+      try {
+        val records  = new util.LinkedList[SourceRecord]()
+        val deadline = System.currentTimeMillis() + 10000
+        while (records.size() < messages.size && System.currentTimeMillis() < deadline) {
+          val _ = mqttManager.getRecords(records)
+        }
+        records.asScala.map(r => new String(r.value().asInstanceOf[Array[Byte]])) shouldBe messages
+      } finally {
+        mqttManager.close()
+      }
+    }
+
     "handle each mqtt source based on the converter" in {
       val source1 = "/mqttSource1"
       val source2 = "/mqttSource2"
